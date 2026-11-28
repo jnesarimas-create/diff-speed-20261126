@@ -48,7 +48,7 @@ fn bumpBase() usize {
 fn bumpAlloc(n: usize, alignment: usize) ?[*]u8 {
     const base = bumpBase();
     const aligned = std.mem.alignForward(usize, base, alignment);
-    const end = aligned + n;
+    const end = std.math.add(usize, aligned, n) catch return null;
     // Never cross the host-set limit (the I/O buffer base); without this,
     // end > mem_bytes alone lets the heap silently overwrite inputs placed
     // at a fixed high offset once memory has already been grown past them.
@@ -64,6 +64,7 @@ fn bumpAlloc(n: usize, alignment: usize) ?[*]u8 {
 
 export fn beginCase() void {
     g_bump = @intFromPtr(&__heap_base);
+    g_prepValid = false;
 }
 
 // A std.mem.Allocator backed by the bump allocator (free is a no-op;
@@ -84,7 +85,11 @@ fn bumpAllocFn(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize
 fn bumpResizeFn(_: *anyopaque, buf: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
     // Only the top block can grow in place.
     if (@intFromPtr(buf.ptr) + buf.len == g_bump) {
-        const end = @intFromPtr(buf.ptr) + new_len;
+        const end = std.math.add(usize, @intFromPtr(buf.ptr), new_len) catch return false;
+        // Never cross the host-set limit (the I/O buffer base): the top
+        // block's in-place growth would otherwise silently overwrite the
+        // inputs placed at a fixed high offset.
+        if (g_limit != 0 and end > g_limit) return false;
         const mem_bytes = @wasmMemorySize(0) * 65536;
         if (end > mem_bytes) {
             const need_pages = (end - mem_bytes + 65535) / 65536;
@@ -144,9 +149,12 @@ fn lineEql(a: Line, b: Line) bool {
 fn lineHash(l: Line) u64 {
     // FNV-1a over u64 words (8 bytes at a time): ~8x fewer iterations
     // than byte-at-a-time FNV, and a few lines of code (Wyhash pulled in
-    // ~570 KiB of std lib).
+    // ~570 KiB of std lib). The length is mixed in at the END (not
+    // seeded at the start) so the same hash can be accumulated
+    // incrementally while a line streams through the JSON decoder
+    // (HashFeed below); the two computations are bit-identical.
     const bytes = l.ptr[0..l.len];
-    var h: u64 = 0xcbf29ce484222325 ^ @as(u64, l.len);
+    var h: u64 = 0xcbf29ce484222325;
     var i: usize = 0;
     while (i + 8 <= bytes.len) : (i += 8) {
         h ^= std.mem.readInt(u64, bytes[i..][0..8], .little);
@@ -160,8 +168,93 @@ fn lineHash(l: Line) u64 {
     }
     h ^= tail;
     h *%= 0x100000001b3;
+    h ^= @as(u64, l.len);
+    h *%= 0x100000001b3;
     return h;
 }
+
+// Incremental lineHash: feeds decoded bytes as they arrive (in runs of
+// any length) and finalises with the line length. Produces exactly
+// lineHash() for the same bytes, so the JSON decoder can hash each line
+// while it decodes it instead of re-reading the line later.
+const HashFeed = struct {
+    h: u64 = 0xcbf29ce484222325,
+    pend: u64 = 0,
+    pend_n: u32 = 0,
+
+    fn feed(self: *HashFeed, bytes: []const u8) void {
+        var i: usize = 0;
+        while (self.pend_n < 8 and i < bytes.len) : (i += 1) {
+            self.pend |= @as(u64, bytes[i]) << @intCast(self.pend_n * 8);
+            self.pend_n += 1;
+        }
+        if (self.pend_n == 8) {
+            self.h ^= self.pend;
+            self.h *%= 0x100000001b3;
+            self.pend = 0;
+            self.pend_n = 0;
+        }
+        while (i + 8 <= bytes.len) : (i += 8) {
+            self.h ^= std.mem.readInt(u64, bytes[i..][0..8], .little);
+            self.h *%= 0x100000001b3;
+        }
+        while (i < bytes.len) : (i += 1) {
+            self.pend |= @as(u64, bytes[i]) << @intCast(self.pend_n * 8);
+            self.pend_n += 1;
+        }
+    }
+
+    fn finish(self: *const HashFeed, len: u32) u64 {
+        var h = self.h;
+        h ^= self.pend;
+        h *%= 0x100000001b3;
+        h ^= @as(u64, len);
+        h *%= 0x100000001b3;
+        return h;
+    }
+
+    fn reset(self: *HashFeed) void {
+        self.* = .{};
+    }
+};
+
+// Accumulates the lines of one decoded JSON string (plus each line's
+// incremental hash) while decodeString() scans it. The caller passes a
+// non-null LineAcc for "old"/"new" values; keys decode with null.
+const LineAcc = struct {
+    alloc: std.mem.Allocator,
+    lines: std.ArrayListUnmanaged(Line) = .{},
+    hashes: std.ArrayListUnmanaged(u64) = .{},
+    feed: HashFeed = .{},
+    lineStart: [*]const u8 = undefined,
+
+    fn startString(self: *LineAcc, start: [*]const u8) void {
+        self.feed.reset();
+        self.lineStart = start;
+    }
+
+    fn feedBytes(self: *LineAcc, bytes: []const u8) void {
+        self.feed.feed(bytes);
+    }
+
+    // Records the line [lineStart, dst) once its trailing '\n' has been
+    // written (dst is just past it).
+    fn endLine(self: *LineAcc, dst: [*]const u8) !void {
+        const len: u32 = @intCast(@intFromPtr(dst) - @intFromPtr(self.lineStart));
+        const h = self.feed.finish(len);
+        try self.lines.append(self.alloc, .{ .ptr = self.lineStart, .len = len });
+        try self.hashes.append(self.alloc, h);
+        self.feed.reset();
+        self.lineStart = dst;
+    }
+
+    // Records a trailing partial line (no '\n') at the closing quote.
+    fn endString(self: *LineAcc, dst: [*]const u8) !void {
+        if (@intFromPtr(dst) > @intFromPtr(self.lineStart)) {
+            try self.endLine(dst);
+        }
+    }
+};
 
 // ---- Intern table: B-only, compact 16-byte slots, linear probing ----
 // One slot per distinct B middle line: {hash tag, line ptr, line len, id}.
@@ -182,25 +275,34 @@ const SlotTable = struct {
     slots: []Slot,
     mask: u32,
     next: i32,
+    // Generation stamp per slot (1 = occupied this case, 0 = empty).
+    // The slots themselves are never zeroed: a fresh table costs one
+    // 64 KiB gens memset instead of a 1 MiB slot memset per case, and a
+    // slot is only ever read after its gens entry was set by an insert
+    // in this case, so stale bump bytes are never mistaken for entries.
+    gens: []u8,
 
     fn init(alloc: std.mem.Allocator, cap: u32) !SlotTable {
         const slots = try alloc.alloc(Slot, cap);
-        // id == -1 marks empty; 0xFF bytes give id -1 in every slot.
-        @memset(std.mem.sliceAsBytes(slots), 0xFF);
-        return .{ .slots = slots, .mask = cap - 1, .next = 0 };
+        const gens = try alloc.alloc(u8, cap);
+        @memset(gens, 0);
+        return .{ .slots = slots, .mask = cap - 1, .next = 0, .gens = gens };
+    }
+
+    // Murmur-style finalizer: avalanches the weak low bits of FNV-1a.
+    fn finalizer(h: u64) u64 {
+        var x = h;
+        x ^= x >> 33;
+        x *%= 0xff51afd7ed558ccd;
+        x ^= x >> 33;
+        return x;
     }
 
     fn slotHash(l: Line) u64 {
-        var h = lineHash(l);
-        // Murmur-style finalizer: avalanches the weak low bits of FNV-1a.
-        h ^= h >> 33;
-        h *%= 0xff51afd7ed558ccd;
-        h ^= h >> 33;
-        return h;
+        return finalizer(lineHash(l));
     }
 
     fn slotMatches(s: *const Slot, tag: u32, l: Line) bool {
-        if (s.id == -1) return false;
         if (s.hash != tag or s.len != l.len) return false;
         const p: [*]const u8 = @ptrFromInt(@as(usize, s.ptr));
         return bytesEql(p[0..s.len], l.ptr[0..l.len]);
@@ -208,12 +310,16 @@ const SlotTable = struct {
 
     // Read-only probe: the id of l, or null when l is not in the table.
     fn find(self: *SlotTable, l: Line) ?i32 {
-        const h = slotHash(l);
+        return self.findH(l, lineHash(l));
+    }
+
+    fn findH(self: *SlotTable, l: Line, fnv: u64) ?i32 {
+        const h = finalizer(fnv);
         const tag: u32 = @intCast(h >> 32);
         var idx: u32 = @intCast(h & self.mask);
         while (true) {
+            if (self.gens[idx] == 0) return null;
             const s = &self.slots[idx];
-            if (s.id == -1) return null;
             if (slotMatches(s, tag, l)) return s.id;
             idx = (idx + 1) & self.mask;
         }
@@ -221,22 +327,27 @@ const SlotTable = struct {
 
     // Insert l if absent; returns its id either way.
     fn insert(self: *SlotTable, l: Line) i32 {
-        const h = slotHash(l);
+        return self.insertH(l, lineHash(l));
+    }
+
+    fn insertH(self: *SlotTable, l: Line, fnv: u64) i32 {
+        const h = finalizer(fnv);
         const tag: u32 = @intCast(h >> 32);
         var idx: u32 = @intCast(h & self.mask);
         while (true) {
-            const s = &self.slots[idx];
-            if (s.id == -1) {
+            if (self.gens[idx] == 0) {
                 const id = self.next;
                 self.next += 1;
-                s.* = .{
+                self.slots[idx] = .{
                     .hash = tag,
                     .ptr = @intCast(@intFromPtr(l.ptr)),
                     .len = l.len,
                     .id = id,
                 };
+                self.gens[idx] = 1;
                 return id;
             }
+            const s = &self.slots[idx];
             if (slotMatches(s, tag, l)) return s.id;
             idx = (idx + 1) & self.mask;
         }
@@ -250,6 +361,28 @@ var g_n: u32 = 0;
 var g_m: u32 = 0;
 var g_prefix: u32 = 0;
 var g_suffix: u32 = 0;
+
+// Fused prepare -> solve handoff (Step 3): prepare() already computes the
+// counts and the zero-match-filtered arrays while interning, so solve()
+// can skip its phase 0 when it is called on the exact id arrays prepare()
+// just wrote. The token (id-array pointers + middle lengths) guards
+// against stale reuse; beginCase() clears the flag, and solve() falls
+// back to its own phase 0 whenever the token does not match (direct
+// solve() calls from test-engine-zig / wasmRuns take that path).
+var g_prepValid: bool = false;
+var g_prepAptr: usize = 0;
+var g_prepBptr: usize = 0;
+var g_prepN: i32 = 0;
+var g_prepM: i32 = 0;
+var g_ap: []i32 = &.{};
+var g_bp: []i32 = &.{};
+var g_origA: []i32 = &.{};
+var g_origB: []i32 = &.{};
+var g_cntB: []i32 = &.{};
+var g_cntA: []i32 = &.{};
+var g_maxId: i32 = -1;
+var g_n2f: i32 = 0;
+var g_m2f: i32 = 0;
 
 // Split a byte range into lines the way tokenize() does: one line per '\n'
 // (the '\n' stays with the line), plus one more when a non-empty text does
@@ -297,6 +430,26 @@ export fn prepare(
     const alloc = bumpAllocator();
     const a = splitLines(alloc, oldPtr, oldLen) catch return -2;
     const b = splitLines(alloc, newPtr, newLen) catch return -2;
+    return prepareFromLines(a, null, b, null, hdrPtr, idsPtr);
+}
+
+// Intern + counts + zero-match filter, fused into the intern loops.
+// a/b are the middle-stripped line arrays (full texts; prefix/suffix are
+// stripped here). aHash/bHash are the per-line FNV hashes when the lines
+// came out of the fused JSON decoder, or null to hash on demand
+// (lineHash). Writes the 6-word header and the middle id arrays (a then
+// b) to hdrPtr/idsPtr, exactly as prepare() always has. Also hands
+// solve() the counts and the filtered arrays via the g_prep* globals, so
+// solve() can skip its phase 0 for these exact id arrays.
+fn prepareFromLines(
+    a: []const Line,
+    aHash: ?[]const u64,
+    b: []const Line,
+    bHash: ?[]const u64,
+    hdrPtr: [*]i32,
+    idsPtr: [*]i32,
+) i32 {
+    const alloc = bumpAllocator();
     const n: u32 = @intCast(a.len);
     const m: u32 = @intCast(b.len);
     // Common prefix, then common suffix of what is left (line slices).
@@ -307,6 +460,19 @@ export fn prepare(
         lineEql(a[n - 1 - suffix], b[m - 1 - suffix])) : (suffix += 1) {}
     const n2 = n - prefix - suffix;
     const m2 = m - prefix - suffix;
+    // Counts + filtered arrays, fused into the intern loops below.
+    // cntLen bound: every id is either a B id (< m2 distinct) or a fresh
+    // A-miss id (< m2 + n2), so n2 + m2 + 2 covers all of them.
+    const cntLen: usize = @as(usize, n2) + @as(usize, m2) + 2;
+    const cntB = alloc.alloc(i32, cntLen) catch return -2;
+    const cntA = alloc.alloc(i32, cntLen) catch return -2;
+    @memset(cntB, 0);
+    @memset(cntA, 0);
+    const ap = alloc.alloc(i32, @intCast(n2)) catch return -2;
+    const origA = alloc.alloc(i32, @intCast(n2)) catch return -2;
+    const bp = alloc.alloc(i32, @intCast(m2)) catch return -2;
+    const origB = alloc.alloc(i32, @intCast(m2)) catch return -2;
+    var maxId: i32 = -1;
     // B-only table: insert B's middle lines, then probe A's middle lines
     // read-only. Capacity: next pow2 above 2*m2 (distinct B lines <= m2,
     // so load stays under 50% and a probe always terminates).
@@ -316,17 +482,48 @@ export fn prepare(
     var table = SlotTable.init(alloc, @intCast(@min(cap, 1 << 30))) catch return -2;
     var i: u32 = prefix;
     while (i < m - suffix) : (i += 1) {
-        idsPtr[n2 + (i - prefix)] = table.insert(b[i]);
+        const bi = i - prefix;
+        const h = if (bHash) |hh| hh[i] else lineHash(b[i]);
+        const id = table.insertH(b[i], h);
+        idsPtr[n2 + bi] = id;
+        cntB[@intCast(id)] += 1;
+        if (id > maxId) maxId = id;
     }
+    var n2f: i32 = 0;
     i = prefix;
     while (i < n - suffix) : (i += 1) {
-        if (table.find(a[i])) |id| {
-            idsPtr[i - prefix] = id;
+        const ai = i - prefix;
+        const h = if (aHash) |hh| hh[i] else lineHash(a[i]);
+        if (table.findH(a[i], h)) |id| {
+            idsPtr[ai] = id;
+            // cntB is final by now (all B lines inserted), so the A side
+            // of the zero-match filter happens inline here; cntA counts
+            // only A hits, which is exactly what solve() queries (every
+            // cntA lookup is for an id present in B).
+            cntA[@intCast(id)] += 1;
+            ap[@intCast(n2f)] = id;
+            origA[@intCast(n2f)] = @intCast(ai);
+            n2f += 1;
+            if (id > maxId) maxId = id;
         } else {
             // Zero-match line: fresh id, never stored. It has cntB == 0,
             // so the engine drops it exactly as a stored zero-match id.
-            idsPtr[i - prefix] = table.next;
+            const fresh = table.next;
             table.next += 1;
+            idsPtr[ai] = fresh;
+            if (fresh > maxId) maxId = fresh;
+        }
+    }
+    // B side of the filter needs cntA, which is only complete after the
+    // A loop: one pass over the B ids just written.
+    var m2f: i32 = 0;
+    i = 0;
+    while (i < m2) : (i += 1) {
+        const id = idsPtr[n2 + i];
+        if (cntA[@intCast(id)] > 0) {
+            bp[@intCast(m2f)] = id;
+            origB[@intCast(m2f)] = @intCast(i);
+            m2f += 1;
         }
     }
     hdrPtr[0] = @intCast(n);
@@ -341,6 +538,20 @@ export fn prepare(
     g_m = m;
     g_prefix = prefix;
     g_suffix = suffix;
+    g_ap = ap[0..@intCast(n2f)];
+    g_bp = bp[0..@intCast(m2f)];
+    g_origA = origA[0..@intCast(n2f)];
+    g_origB = origB[0..@intCast(m2f)];
+    g_cntB = cntB;
+    g_cntA = cntA;
+    g_maxId = maxId;
+    g_n2f = n2f;
+    g_m2f = m2f;
+    g_prepAptr = @intFromPtr(idsPtr);
+    g_prepBptr = @intFromPtr(idsPtr) + @as(usize, n2) * 4;
+    g_prepN = @intCast(n2);
+    g_prepM = @intCast(m2);
+    g_prepValid = true;
     return 0;
 }
 
@@ -390,8 +601,9 @@ const Writer = struct {
 };
 
 // written(op, line): op + line when the line ends in '\n', else
-// op + line + '\n%\n'.
-fn writeLine(w: *Writer, op: u8, l: Line) bool {
+// op + line + '\n%\n'. Generic over the writer so the same emitter
+// serves the raw patch (Writer) and the JSON-escaped patch (JsonWriter).
+fn writeLineGeneric(comptime W: type, w: *W, op: u8, l: Line) bool {
     if (!w.putByte(op)) return false;
     if (!w.put(l.ptr[0..l.len])) return false;
     if (l.len == 0 or l.ptr[l.len - 1] != '\n') {
@@ -400,17 +612,23 @@ fn writeLine(w: *Writer, op: u8, l: Line) bool {
     return true;
 }
 
-export fn buildPatch(
-    runsPtr: [*]const i32,
-    runCount: u32,
-    outPtr: [*]u8,
-    outCap: u32,
-) i32 {
-    const alloc = bumpAllocator();
+const Change = struct { o: u32, p: u32, dels: u32, ins: u32 };
+
+const PatchPlan = struct {
+    changes: []Change,
+    hunkStarts: []u32,
+    hunkEnds: []u32,
+    deleted: u32,
+    inserted: u32,
+};
+
+// Runs -> change runs -> hunks. Shared by buildPatch (raw) and
+// buildPatchJson (JSON-escaped); the emission is emitPatch below.
+fn computePatchPlan(runsPtr: [*]const i32, runCount: u32, alloc: std.mem.Allocator) !PatchPlan {
     // Runs come back reversed and already merged; reverse them into order,
     // with the prefix/suffix KEEP runs around the middle.
     var runs: std.ArrayListUnmanaged(Run) = .{};
-    runs.ensureTotalCapacity(alloc, runCount + 2) catch return -2;
+    try runs.ensureTotalCapacity(alloc, runCount + 2);
     if (g_prefix > 0) runs.appendAssumeCapacity(.{ .kind = KEEP, .count = g_prefix });
     var ri: u32 = runCount;
     while (ri > 0) {
@@ -423,7 +641,6 @@ export fn buildPatch(
 
     // The change runs: each a stretch of deletions and insertions between
     // two kept lines.
-    const Change = struct { o: u32, p: u32, dels: u32, ins: u32 };
     var changes: std.ArrayListUnmanaged(Change) = .{};
     var o: u32 = 0;
     var p: u32 = 0;
@@ -437,12 +654,12 @@ export fn buildPatch(
         }
         var c: *Change = undefined;
         if (changes.items.len == 0) {
-            changes.append(alloc, .{ .o = o, .p = p, .dels = 0, .ins = 0 }) catch return -2;
+            try changes.append(alloc, .{ .o = o, .p = p, .dels = 0, .ins = 0 });
             c = &changes.items[changes.items.len - 1];
         } else {
             const last = &changes.items[changes.items.len - 1];
             if (last.o + last.dels != o or last.p + last.ins != p) {
-                changes.append(alloc, .{ .o = o, .p = p, .dels = 0, .ins = 0 }) catch return -2;
+                try changes.append(alloc, .{ .o = o, .p = p, .dels = 0, .ins = 0 });
                 c = &changes.items[changes.items.len - 1];
             } else {
                 c = last;
@@ -464,71 +681,111 @@ export fn buildPatch(
     var hunkEnds: std.ArrayListUnmanaged(u32) = .{};
     for (changes.items, 0..) |c, ci| {
         if (hunkEnds.items.len == 0) {
-            hunkStarts.append(alloc, @intCast(ci)) catch return -2;
-            hunkEnds.append(alloc, @intCast(ci + 1)) catch return -2;
+            try hunkStarts.append(alloc, @intCast(ci));
+            try hunkEnds.append(alloc, @intCast(ci + 1));
             continue;
         }
         const prev = changes.items[hunkEnds.items[hunkEnds.items.len - 1] - 1];
         if (c.o - (prev.o + prev.dels) <= 2 * CONTEXT) {
             hunkEnds.items[hunkEnds.items.len - 1] = @intCast(ci + 1);
         } else {
-            hunkStarts.append(alloc, @intCast(ci)) catch return -2;
-            hunkEnds.append(alloc, @intCast(ci + 1)) catch return -2;
+            try hunkStarts.append(alloc, @intCast(ci));
+            try hunkEnds.append(alloc, @intCast(ci + 1));
         }
     }
 
-    var w = Writer{ .ptr = outPtr, .cap = outCap };
-    if (!w.put("makefun-diff/1 old=")) return -1;
-    if (!w.putU32(g_n)) return -1;
-    if (!w.put(" new=")) return -1;
-    if (!w.putU32(g_m)) return -1;
-    if (!w.put(" hunks=")) return -1;
-    if (!w.putU32(@intCast(hunkStarts.items.len))) return -1;
-    if (!w.put(" deleted=")) return -1;
-    if (!w.putU32(deleted)) return -1;
-    if (!w.put(" inserted=")) return -1;
-    if (!w.putU32(inserted)) return -1;
-    if (!w.putByte('\n')) return -1;
+    return .{
+        .changes = changes.items,
+        .hunkStarts = hunkStarts.items,
+        .hunkEnds = hunkEnds.items,
+        .deleted = deleted,
+        .inserted = inserted,
+    };
+}
 
-    for (hunkStarts.items, hunkEnds.items) |hs, he| {
-        const first = changes.items[hs];
-        const last = changes.items[he - 1];
+// Header + hunks for a PatchPlan, into any writer with put/putByte/
+// putU32 (Writer for the raw patch, JsonWriter for the JSON-escaped
+// patch). Returns false on overflow.
+fn emitPatch(comptime W: type, w: *W, plan: PatchPlan) bool {
+    if (!w.put("makefun-diff/1 old=")) return false;
+    if (!w.putU32(g_n)) return false;
+    if (!w.put(" new=")) return false;
+    if (!w.putU32(g_m)) return false;
+    if (!w.put(" hunks=")) return false;
+    if (!w.putU32(@intCast(plan.hunkStarts.len))) return false;
+    if (!w.put(" deleted=")) return false;
+    if (!w.putU32(plan.deleted)) return false;
+    if (!w.put(" inserted=")) return false;
+    if (!w.putU32(plan.inserted)) return false;
+    if (!w.putByte('\n')) return false;
+
+    for (plan.hunkStarts, plan.hunkEnds) |hs, he| {
+        const first = plan.changes[hs];
+        const last = plan.changes[he - 1];
         const oldStart = if (first.o > CONTEXT) first.o - CONTEXT else 0;
         const newStart = first.p - (first.o - oldStart);
         const after = @min(CONTEXT, g_n - (last.o + last.dels));
         const oldEnd = last.o + last.dels + after;
         const newEnd = last.p + last.ins + after;
-        if (!w.put("@ ")) return -1;
-        if (!w.putU32(oldStart + 1)) return -1;
-        if (!w.putByte(' ')) return -1;
-        if (!w.putU32(oldEnd - oldStart)) return -1;
-        if (!w.putByte(' ')) return -1;
-        if (!w.putU32(newStart + 1)) return -1;
-        if (!w.putByte(' ')) return -1;
-        if (!w.putU32(newEnd - newStart)) return -1;
-        if (!w.putByte('\n')) return -1;
+        if (!w.put("@ ")) return false;
+        if (!w.putU32(oldStart + 1)) return false;
+        if (!w.putByte(' ')) return false;
+        if (!w.putU32(oldEnd - oldStart)) return false;
+        if (!w.putByte(' ')) return false;
+        if (!w.putU32(newStart + 1)) return false;
+        if (!w.putByte(' ')) return false;
+        if (!w.putU32(newEnd - newStart)) return false;
+        if (!w.putByte('\n')) return false;
         var at: u32 = oldStart;
         var ci: u32 = hs;
         while (ci < he) : (ci += 1) {
-            const c = changes.items[ci];
+            const c = plan.changes[ci];
             while (at < c.o) : (at += 1) {
-                if (!writeLine(&w, '=', g_a[at])) return -1;
+                if (!writeLineGeneric(W, w, '=', g_a[at])) return false;
             }
             var k: u32 = 0;
             while (k < c.dels) : (k += 1) {
-                if (!writeLine(&w, '-', g_a[c.o + k])) return -1;
+                if (!writeLineGeneric(W, w, '-', g_a[c.o + k])) return false;
             }
             k = 0;
             while (k < c.ins) : (k += 1) {
-                if (!writeLine(&w, '+', g_b[c.p + k])) return -1;
+                if (!writeLineGeneric(W, w, '+', g_b[c.p + k])) return false;
             }
             at = c.o + c.dels;
         }
         while (at < oldEnd) : (at += 1) {
-            if (!writeLine(&w, '=', g_a[at])) return -1;
+            if (!writeLineGeneric(W, w, '=', g_a[at])) return false;
         }
     }
+    return true;
+}
+
+export fn buildPatch(
+    runsPtr: [*]const i32,
+    runCount: u32,
+    outPtr: [*]u8,
+    outCap: u32,
+) i32 {
+    const alloc = bumpAllocator();
+    const plan = computePatchPlan(runsPtr, runCount, alloc) catch return -2;
+    var w = Writer{ .ptr = outPtr, .cap = outCap };
+    if (!emitPatch(Writer, &w, plan)) return -1;
     return @intCast(w.pos);
+}
+
+// Writes the patch as a JSON string literal (quotes + escapes) straight
+// into the answers.json writer, with no patchBuf and no second pass over
+// the patch bytes. The wrapping quotes go to the raw writer (they must
+// NOT be escaped); the patch content goes through the JsonWriter.
+// Returns 0 on success, -1 on overflow, -2 on alloc failure.
+fn buildPatchJson(w: *Writer, runsPtr: [*]const i32, runCount: u32) i32 {
+    const alloc = bumpAllocator();
+    const plan = computePatchPlan(runsPtr, runCount, alloc) catch return -2;
+    if (!w.putByte('"')) return -1;
+    var jw = JsonWriter{ .w = w };
+    if (!emitPatch(JsonWriter, &jw, plan)) return -1;
+    if (!w.putByte('"')) return -1;
+    return 0;
 }
 // ---- Banded Theorem-L engine (faithful port of rev4/banded.wat) ----
 //
@@ -542,35 +799,21 @@ export fn buildPatch(
 //
 // Phases (mirroring banded.wat):
 //   0. maxId; count arrays; zero-match filter -> ap/origA, bp/origB.
-//   1. CSR occurrence lists of B' per id, descending j (occOff/occ).
+//   1. CSR occurrence lists of B' per id, ascending j (occOff/occ),
+//      plus monotonic band cursors occLo/occHi per id.
 //   2. Lower bound L_lb: LIS over unique-in-both anchors + per-gap exact
 //      LCS (two-row DP, skipped when ga*gb > 100000, i64 product).
 //      Band J in [I-uUb, I+vUb], uUb = n2-L_lb, vUb = m2-L_lb.
-//   3. Masks for high-frequency ids (cntB > 128 and cntA > 0).
-//   4. Rows: Path 1 (cntB <= 128) direct bitset ops on the u64 tails
-//      bitset S + Fenwick for ranks; Path 2 (cntB > 128) banded CIP.
-//      maxW skips the Path-1 scan when the new bit is the highest in S.
-//      Lazy Fenwick: Path 2 defers updates via deltaArr + dirty range.
+//   3. Masks for high-frequency ids (cntB > PATH1_MAX and cntA > 0).
+//   4. Rows: Path 1 (cntB <= PATH1_MAX) direct bitset ops on the u64
+//      tails bitset S + wordPop/blockPop 2-level popcounts for ranks,
+//      with a maxJ/curL fast path (k > maxJ => rank is curL+1) and
+//      monotonic band cursors (occLo/occHi, occ ascending j); Path 2
+//      (cntB > PATH1_MAX) banded CIP with a dirty (w, delta) stack
+//      applied after the row, rankSum only when a bit is added, and a
+//      mm==0 steady-state skip. maxW skips the Path-1 scan when the new
+//      bit is the highest in S. (Fenwick + deltaArr deleted in rev 7.)
 //   5. Min-i backtracking -> pairs; pairs -> merged runs (reversed).
-
-fn fAdd(bit: []i32, n: i32, i: i32, delta: i32) void {
-    var x: u32 = @intCast(i + 1);
-    const nn: u32 = @intCast(n);
-    while (x <= nn) {
-        bit[x] += delta;
-        x += x & (0 -% x);
-    }
-}
-
-fn fSum(bit: []i32, i: i32) i32 {
-    var s: i32 = 0;
-    var x: u32 = @intCast(i);
-    while (x != 0) {
-        s += bit[x];
-        x -= x & (0 -% x);
-    }
-    return s;
-}
 
 // Record a frontier node for rank r, row i, column j.
 // Same-row rule: Path 1 (descending j) overwrites to keep the smallest j;
@@ -596,7 +839,35 @@ fn recordNode(head: []i32, nodeI: []i32, nodeJ: []i32, nodePrev: []i32, nodes: *
 // (ai, bj) are the anchor coordinates, or (-1, -1) for the leading gap.
 // dpPrev/dpCur are scratch of length >= gb+1. Caller guarantees ga, gb > 0
 // and ga*gb (i64) <= 100000.
+// Step 2e: strip a matching prefix/suffix of the gap first (O(min(ga,gb))).
+// Each trimmed pair is in every LCS, so it adds 1 to the result; if either
+// side empties, the trim count is the whole answer.
 fn gapLcs(ap: []const i32, bp: []const i32, ai: i32, bj: i32, ga: i32, gb: i32, dpPrevIn: []i32, dpCurIn: []i32) i32 {
+    var a0 = ai + 1;
+    var b0 = bj + 1;
+    var g0 = ga;
+    var g1 = gb;
+    var trim: i32 = 0;
+    while (g0 > 0 and g1 > 0 and ap[@intCast(a0)] == bp[@intCast(b0)]) {
+        a0 += 1;
+        b0 += 1;
+        g0 -= 1;
+        g1 -= 1;
+        trim += 1;
+    }
+    while (g0 > 0 and g1 > 0 and ap[@intCast(a0 + g0 - 1)] == bp[@intCast(b0 + g1 - 1)]) {
+        g0 -= 1;
+        g1 -= 1;
+        trim += 1;
+    }
+    if (g0 == 0 or g1 == 0) return trim;
+    // DP over the trimmed gap ap[a0..a0+g0), bp[b0..b0+g1).
+    const aa = a0 - 1;
+    const bb = b0 - 1;
+    return trim + gapLcsInner(ap, bp, aa, bb, g0, g1, dpPrevIn, dpCurIn);
+}
+
+fn gapLcsInner(ap: []const i32, bp: []const i32, ai: i32, bj: i32, ga: i32, gb: i32, dpPrevIn: []i32, dpCurIn: []i32) i32 {
     var prev = dpPrevIn;
     var cur = dpCurIn;
     var y: i32 = 0;
@@ -625,6 +896,20 @@ fn popcnt(x: u64) i32 {
     return @intCast(@popCount(x));
 }
 
+// Rank of a bit in word w: number of set bits in S[0..w) (OLD counts).
+// wordPop holds the per-word popcount, blockPop the sum over each block of
+// 16 words. Updates are O(1) (2 stores); rankSum is O(32) but is only
+// called on the ~7% of rows that miss the maxJ fast path.
+inline fn rankSum(wordPop: []const i32, blockPop: []const i32, w: i32) i32 {
+    var s: i32 = 0;
+    const fullBlocks: usize = @intCast(w >> 4);
+    var b: usize = 0;
+    while (b < fullBlocks) : (b += 1) s += blockPop[b];
+    var i: usize = fullBlocks * 16;
+    while (i < @as(usize, @intCast(w))) : (i += 1) s += wordPop[i];
+    return s;
+}
+
 export fn solve(
     aPtr: [*]const i32,
     bPtr: [*]const i32,
@@ -638,62 +923,91 @@ export fn solve(
     const alloc = bumpAllocator();
     const saved_bump = bumpBase();
     defer g_bump = saved_bump;
+    // Path 1 / Path 2 threshold (swept in rev 7 Step 2d; 128 kept).
+    // Path 1 (cntB <= PATH1_MAX) does direct bitset ops; Path 2 (cntB >
+    // PATH1_MAX) does banded CIP with a precomputed mask. Must stay in
+    // sync across the numHigh count, the mask-slot assignment, and the
+    // row dispatch below.
+    const PATH1_MAX: i32 = 128;
 
-    // --- maxId over a and b ---
+    // --- Phase 0: counts + zero-match filter ---
+    // When prepare() ran for these exact id arrays it already computed
+    // cntB/cntA and the filtered ap/origA, bp/origB inside its intern
+    // loops; reuse them (g_prep* token). Otherwise (direct solve() calls
+    // from test-engine-zig / wasmRuns) do the standalone setup.
+    var ap: []i32 = undefined;
+    var origA: []i32 = undefined;
+    var bp: []i32 = undefined;
+    var origB: []i32 = undefined;
+    var cntB: []i32 = undefined;
+    var cntA: []i32 = undefined;
     var maxId: i32 = -1;
+    var n2: i32 = 0;
+    var m2: i32 = 0;
     var i: i32 = 0;
-    while (i < n) : (i += 1) {
-        const id = aPtr[@intCast(i)];
-        if (id > maxId) maxId = id;
-    }
-    i = 0;
-    while (i < m) : (i += 1) {
-        const id = bPtr[@intCast(i)];
-        if (id > maxId) maxId = id;
+    const useFused = g_prepValid and @intFromPtr(aPtr) == g_prepAptr and
+        @intFromPtr(bPtr) == g_prepBptr and n == g_prepN and m == g_prepM;
+    if (useFused) {
+        ap = g_ap;
+        origA = g_origA;
+        bp = g_bp;
+        origB = g_origB;
+        cntB = g_cntB;
+        cntA = g_cntA;
+        maxId = g_maxId;
+        n2 = g_n2f;
+        m2 = g_m2f;
+    } else {
+        // maxId over a and b.
+        while (i < n) : (i += 1) {
+            const id = aPtr[@intCast(i)];
+            if (id > maxId) maxId = id;
+        }
+        i = 0;
+        while (i < m) : (i += 1) {
+            const id = bPtr[@intCast(i)];
+            if (id > maxId) maxId = id;
+        }
+        const cntLen0: usize = @intCast(maxId + 2);
+        cntB = alloc.alloc(i32, cntLen0) catch return -2;
+        cntA = alloc.alloc(i32, cntLen0) catch return -2;
+        @memset(cntB, 0);
+        @memset(cntA, 0);
+        i = 0;
+        while (i < m) : (i += 1) {
+            cntB[@intCast(bPtr[@intCast(i)])] += 1;
+        }
+        i = 0;
+        while (i < n) : (i += 1) {
+            cntA[@intCast(aPtr[@intCast(i)])] += 1;
+        }
+        // Zero-match filter: ap/origA (a lines present in b), bp/origB.
+        ap = alloc.alloc(i32, @intCast(n)) catch return -2;
+        origA = alloc.alloc(i32, @intCast(n)) catch return -2;
+        bp = alloc.alloc(i32, @intCast(m)) catch return -2;
+        origB = alloc.alloc(i32, @intCast(m)) catch return -2;
+        i = 0;
+        while (i < n) : (i += 1) {
+            const id = aPtr[@intCast(i)];
+            if (cntB[@intCast(id)] > 0) {
+                ap[@intCast(n2)] = id;
+                origA[@intCast(n2)] = i;
+                n2 += 1;
+            }
+        }
+        i = 0;
+        while (i < m) : (i += 1) {
+            const id = bPtr[@intCast(i)];
+            if (cntA[@intCast(id)] > 0) {
+                bp[@intCast(m2)] = id;
+                origB[@intCast(m2)] = i;
+                m2 += 1;
+            }
+        }
     }
     const cntLen: usize = @intCast(maxId + 2);
-
-    // --- Count arrays, zeroed ---
-    const cntB = alloc.alloc(i32, cntLen) catch return -2;
-    const cntA = alloc.alloc(i32, cntLen) catch return -2;
     const cntBp = alloc.alloc(i32, cntLen) catch return -2;
-    @memset(cntB, 0);
-    @memset(cntA, 0);
     @memset(cntBp, 0);
-    i = 0;
-    while (i < m) : (i += 1) {
-        cntB[@intCast(bPtr[@intCast(i)])] += 1;
-    }
-    i = 0;
-    while (i < n) : (i += 1) {
-        cntA[@intCast(aPtr[@intCast(i)])] += 1;
-    }
-
-    // --- Zero-match filter: ap/origA (a lines present in b), bp/origB ---
-    const ap = alloc.alloc(i32, @intCast(n)) catch return -2;
-    const origA = alloc.alloc(i32, @intCast(n)) catch return -2;
-    const bp = alloc.alloc(i32, @intCast(m)) catch return -2;
-    const origB = alloc.alloc(i32, @intCast(m)) catch return -2;
-    var n2: i32 = 0;
-    i = 0;
-    while (i < n) : (i += 1) {
-        const id = aPtr[@intCast(i)];
-        if (cntB[@intCast(id)] > 0) {
-            ap[@intCast(n2)] = id;
-            origA[@intCast(n2)] = i;
-            n2 += 1;
-        }
-    }
-    var m2: i32 = 0;
-    i = 0;
-    while (i < m) : (i += 1) {
-        const id = bPtr[@intCast(i)];
-        if (cntA[@intCast(id)] > 0) {
-            bp[@intCast(m2)] = id;
-            origB[@intCast(m2)] = i;
-            m2 += 1;
-        }
-    }
 
     // No matches at all: runs are DELETE n, INSERT m (chronological order;
     // the out region holds them reversed, so INSERT m goes first).
@@ -715,15 +1029,16 @@ export fn solve(
 
     // --- Layout sizes ---
     const minNM: i32 = @min(n2, m2);
-    var arenaCap: i32 = minNM * 4 + 16384;
-    const ARENA_MAX: i32 = 16777216;
-    if (arenaCap > ARENA_MAX) arenaCap = ARENA_MAX;
+    // Arena sized in u64 (minNM * 2 can overflow i32 on huge inputs) and
+    // shrunk: practice cases use only 22k-32k nodes (~384 KB).
+    const ARENA_MAX: u64 = 16777216;
+    const arenaCap: i32 = @intCast(@min(@as(u64, @intCast(minNM)) * 2 + 4096, ARENA_MAX));
     const W: i32 = (m2 + 63) >> 6; // ceil(m2/64)
     // numHigh = ids with cntB > 128 present in a.
     var numHigh: i32 = 0;
     i = 0;
     while (i <= maxId) : (i += 1) {
-        if (cntB[@intCast(i)] > 128 and cntA[@intCast(i)] > 0) numHigh += 1;
+        if (cntB[@intCast(i)] > PATH1_MAX and cntA[@intCast(i)] > 0) numHigh += 1;
     }
 
     // --- CSR occurrence lists of B' per id, descending j ---
@@ -740,13 +1055,24 @@ export fn solve(
     }
     @memcpy(occCur, occOff);
     const occ = alloc.alloc(i32, @intCast(m2)) catch return -2;
-    var j: i32 = m2 - 1;
-    while (j >= 0) : (j -= 1) {
+    // Ascending j within each id (was descending): the monotonic band
+    // cursors below need ascending order.
+    var j: i32 = 0;
+    while (j < m2) : (j += 1) {
         const id = bp[@intCast(j)];
         const k = occCur[@intCast(id)];
         occ[@intCast(k)] = j;
         occCur[@intCast(id)] = k + 1;
     }
+    // Monotonic band cursors for Path 1 (Step 2c): occ[occLo[id]..occHi[id])
+    // is exactly the in-band occurrences of id. Both pointers only ever
+    // advance (jLo/jHi grow with i), so every occ entry crosses each
+    // boundary at most once (O(m2) total) instead of rescanning the
+    // out-of-band head of the list on every row.
+    const occLo = alloc.alloc(i32, cntLen) catch return -2;
+    const occHi = alloc.alloc(i32, cntLen) catch return -2;
+    @memcpy(occLo, occOff);
+    @memcpy(occHi, occOff);
 
     // --- Lower bound L_lb: LIS over unique-in-both + per-gap exact LCS ---
     const posB = alloc.alloc(i32, cntLen) catch return -2;
@@ -778,6 +1104,19 @@ export fn solve(
     var k2: i32 = 0;
     while (k2 < U) : (k2 += 1) {
         const jj = anchorJ[@intCast(k2)];
+        // Fast path: jj is above every tail, so the binary search below
+        // would return lo == lisLen. Anchor B positions are almost
+        // always increasing across consecutive anchors (the texts are
+        // ~97% identical), so this fires for the vast majority of
+        // anchors and skips the whole binary search. Exactly the
+        // lo == lisLen branch of the code below.
+        if (lisLen > 0 and jj > lisTails[@intCast(lisLen - 1)]) {
+            lisPrev[@intCast(k2)] = lisTailIdx[@intCast(lisLen - 1)];
+            lisTails[@intCast(lisLen)] = jj;
+            lisTailIdx[@intCast(lisLen)] = k2;
+            lisLen += 1;
+            continue;
+        }
         var lo: i32 = 0;
         var hi: i32 = lisLen;
         while (lo < hi) {
@@ -836,37 +1175,54 @@ export fn solve(
     var slot: i32 = 0;
     i = 0;
     while (i <= maxId) : (i += 1) {
-        if (cntB[@intCast(i)] > 128 and cntA[@intCast(i)] > 0) {
+        if (cntB[@intCast(i)] > PATH1_MAX and cntA[@intCast(i)] > 0) {
             maskIdx[@intCast(i)] = slot;
             slot += 1;
         }
     }
-    const masks = alloc.alloc(u64, @intCast(numHigh * W)) catch return -2;
+    const masks = alloc.alloc(u64, @as(usize, @intCast(numHigh)) * @as(usize, @intCast(W))) catch return -2;
     @memset(masks, 0);
     j = 0;
     while (j < m2) : (j += 1) {
         const id = bp[@intCast(j)];
         const sl = maskIdx[@intCast(id)];
         if (sl != -1) {
-            const kk = sl * W + (j >> 6);
-            masks[@intCast(kk)] |= @as(u64, 1) << @as(u6, @intCast(j & 63));
+            const kk: usize = @as(usize, @intCast(sl)) * @as(usize, @intCast(W)) + @as(usize, @intCast(j >> 6));
+            masks[kk] |= @as(u64, 1) << @as(u6, @intCast(j & 63));
         }
     }
 
-    // --- S, Fenwick, head, arena ---
+    // --- S, 2-level popcounts, head, arena ---
+    // The Fenwick tree is replaced by wordPop (per-word popcount) +
+    // blockPop (sum over each 16-word block). Updates are O(1) (2 stores)
+    // instead of a 9-step Fenwick loop; rankSum is O(32) but is only
+    // called on rows that miss the maxJ fast path. wordPop/blockPop hold
+    // OLD counts until a row's dirty stack is applied (Path 2), so ranks
+    // computed mid-row are always from the pre-row S.
     const S = alloc.alloc(u64, @intCast(W)) catch return -2;
     @memset(S, 0);
-    const fenwick = alloc.alloc(i32, @intCast(W + 2)) catch return -2;
-    @memset(fenwick, 0);
-    const deltaArr = alloc.alloc(i32, @intCast(W)) catch return -2;
+    const wordPop = alloc.alloc(i32, @intCast(W)) catch return -2;
+    @memset(wordPop, 0);
+    const blockPop = alloc.alloc(i32, @intCast(@divTrunc(W, 16) + 1)) catch return -2;
+    @memset(blockPop, 0);
     const head = alloc.alloc(i32, @intCast(minNM + 2)) catch return -2;
     @memset(head, -1);
     const nodeI = alloc.alloc(i32, @intCast(arenaCap)) catch return -2;
     const nodeJ = alloc.alloc(i32, @intCast(arenaCap)) catch return -2;
     const nodePrev = alloc.alloc(i32, @intCast(arenaCap)) catch return -2;
-    const pairs = alloc.alloc(i32, @intCast(2 * (minNM + 1))) catch return -2;
+    const pairs = alloc.alloc(i32, @as(usize, @intCast(minNM)) * 2 + 2) catch return -2;
     var nodes: i32 = 0;
     var maxW: i32 = -1;
+    // maxJ = highest set bit index in S (may go stale-high when a bit is
+    // cleared above it; stale-high is safe for the fast-path check, it
+    // only costs a slow path). curL = exact total popcount of S.
+    var maxJ: i32 = -1;
+    var curL: i32 = 0;
+    // Path 2 dirty stack: (word, delta) pairs for words changed this row.
+    // Applied to wordPop/blockPop after the row (so rankSum sees OLD
+    // counts mid-row). Capacity W is a safe bound (one entry per word).
+    const dirtyW = alloc.alloc(i32, @intCast(W)) catch return -2;
+    const dirtyD = alloc.alloc(i32, @intCast(W)) catch return -2;
 
     // --- Banded Hybrid Bitset Theorem-L ---
     i = 0;
@@ -877,68 +1233,90 @@ export fn solve(
         var jHi: i32 = i + vUb;
         if (jHi > m2 - 1) jHi = m2 - 1;
         if (jLo <= jHi) {
-            if (cntB[@intCast(id)] <= 128) {
+            if (cntB[@intCast(id)] <= PATH1_MAX) {
                 // ---- Path 1: low-frequency rows, direct bitset ops ----
-                var jj: i32 = occOff[@intCast(id)];
-                const jEnd: i32 = occOff[@intCast(id + 1)];
-                while (jj < jEnd) {
+                // Advance the monotonic cursors to the band [jLo, jHi].
+                // occ is ascending j within each id, so occLo only moves
+                // forward as jLo grows and occHi only as jHi grows.
+                const offEnd: i32 = occOff[@intCast(id + 1)];
+                while (occLo[@intCast(id)] < offEnd and occ[@intCast(occLo[@intCast(id)])] < jLo) occLo[@intCast(id)] += 1;
+                while (occHi[@intCast(id)] < offEnd and occ[@intCast(occHi[@intCast(id)])] <= jHi) occHi[@intCast(id)] += 1;
+                // Iterate descending j (occHi-1 down to occLo) so the
+                // same-row rule (keep the smallest j) is the overwrite.
+                var jj: i32 = occHi[@intCast(id)] - 1;
+                while (jj >= occLo[@intCast(id)]) : (jj -= 1) {
                     const k = occ[@intCast(jj)];
-                    if (k > jHi) {
-                        jj += 1;
-                        continue;
-                    }
-                    if (k < jLo) break;
                     const w: i32 = k >> 6;
                     const bit: i32 = k & 63;
                     const mm: u64 = @as(u64, 1) << @as(u6, @intCast(bit));
-                    if (S[@intCast(w)] & mm != 0) {
-                        jj += 1;
+                    if (S[@intCast(w)] & mm != 0) continue;
+                    if (k > maxJ) {
+                        // Fast path: k is above every set bit in S, so this
+                        // extends the LIS. Rank is provably curL + 1 (zero
+                        // rankSum/popcnt/scan/same-row check; head[curL+1]
+                        // is guaranteed -1). Push the node directly.
+                        const r = curL + 1;
+                        S[@intCast(w)] |= mm;
+                        wordPop[@intCast(w)] += 1;
+                        blockPop[@intCast(w >> 4)] += 1;
+                        curL += 1;
+                        maxJ = k;
+                        if (w > maxW) maxW = w;
+                        if (nodes >= arenaCap) return -5;
+                        nodeI[@intCast(nodes)] = i;
+                        nodeJ[@intCast(nodes)] = k;
+                        nodePrev[@intCast(nodes)] = -1;
+                        head[@intCast(r)] = nodes;
+                        nodes += 1;
                         continue;
                     }
-                    const r = fSum(fenwick, w) + popcnt(S[@intCast(w)] & (mm - 1)) + 1;
+                    // Slow path: rank from the 2-level popcounts (OLD S).
+                    const r = rankSum(wordPop, blockPop, w) + popcnt(S[@intCast(w)] & (mm - 1)) + 1;
                     S[@intCast(w)] |= mm;
-                    // maxW = highest word index in S with any 1-bit (only
-                    // ever rises here; it may go stale-high when a bit is
-                    // cleared above, which only costs a few extra scan
-                    // loads, never correctness).
+                    wordPop[@intCast(w)] += 1;
+                    blockPop[@intCast(w >> 4)] += 1;
                     if (w > maxW) maxW = w;
+                    // Clear the lowest set bit above the new bit (same word
+                    // first, then later words up to maxW). Net popcount is
+                    // unchanged when one is cleared; curL rises only when
+                    // no higher bit exists (a genuine extension).
                     const s = S[@intCast(w)];
                     var added: u64 = 0;
                     if (bit != 63) {
                         added = s & ~((@as(u64, 1) << @as(u6, @intCast(bit + 1))) - 1);
                     }
                     if (added != 0) {
-                        S[@intCast(w)] ^= added & (0 -% added);
+                        const lsb = added & (0 -% added);
+                        S[@intCast(w)] ^= lsb;
+                        wordPop[@intCast(w)] -= 1;
+                        blockPop[@intCast(w >> 4)] -= 1;
+                    } else if (w >= maxW) {
+                        curL += 1;
                     } else {
-                        // w == maxW means this bit is the highest in S: no
-                        // bit above it exists, so the scan would check only
-                        // zero words. Skip it; otherwise scan only up to maxW.
-                        if (w >= maxW) {
-                            fAdd(fenwick, W, w, 1);
+                        var x: i32 = w + 1;
+                        while (x <= maxW and S[@intCast(x)] == 0) : (x += 1) {}
+                        if (x > maxW) {
+                            curL += 1;
                         } else {
-                            var x: i32 = w + 1;
-                            while (x <= maxW and S[@intCast(x)] == 0) : (x += 1) {}
-                            if (x > maxW) {
-                                fAdd(fenwick, W, w, 1);
-                            } else {
-                                const sx = S[@intCast(x)];
-                                S[@intCast(x)] ^= sx & (0 -% sx);
-                                fAdd(fenwick, W, w, 1);
-                                fAdd(fenwick, W, x, -1);
-                            }
+                            const sx = S[@intCast(x)];
+                            const lsb = sx & (0 -% sx);
+                            S[@intCast(x)] ^= lsb;
+                            wordPop[@intCast(x)] -= 1;
+                            blockPop[@intCast(x >> 4)] -= 1;
                         }
                     }
                     // Record node: same row keeps the smallest j (overwrite).
                     if (recordNode(head, nodeI, nodeJ, nodePrev, &nodes, arenaCap, r, i, k, true) != 0) return -5;
-                    jj += 1;
                 }
             } else {
                 // ---- Path 2: high-frequency rows, banded CIP ----
+                // basePop and deltaArr are deleted: wordPop/blockPop still
+                // hold OLD counts until the row ends, so rankSum is exact
+                // mid-row; changed words are pushed to a dirty stack and
+                // applied after the loop.
                 const sl = maskIdx[@intCast(id)];
                 const wLo: i32 = jLo >> 6;
                 const wHi: i32 = jHi >> 6;
-                var dirtyLo: i32 = W;
-                var dirtyHi: i32 = 0;
                 var carry: u64 = undefined;
                 var borrow: u64 = undefined;
                 if (wLo == 0) {
@@ -948,11 +1326,11 @@ export fn solve(
                     carry = (S[@intCast(wLo - 1)] >> 63) & 1;
                     borrow = 1 ^ carry;
                 }
-                const maskBase: i32 = sl * W; // u64-word index into masks
-                var basePop: i32 = fSum(fenwick, wLo);
+                const maskBase: usize = @as(usize, @intCast(sl)) * @as(usize, @intCast(W));
+                var dirtyN: i32 = 0;
                 var w: i32 = wLo;
                 while (w <= wHi) : (w += 1) {
-                    var mm = masks[@intCast(maskBase + w)];
+                    var mm = masks[maskBase + @as(usize, @intCast(w))];
                     if (w == wLo) {
                         mm &= (@as(u64, 0) -% 1) << @as(u6, @intCast(jLo & 63));
                     }
@@ -960,6 +1338,18 @@ export fn solve(
                         mm &= (@as(u64, 1) << @as(u6, @intCast((jHi & 63) + 1))) - 1;
                     }
                     const s = S[@intCast(w)]; // OLD word
+                    // Steady-state skip: no matches in this word and the
+                    // incoming borrow matches the incoming carry, so the
+                    // CIP update leaves the word unchanged. Just thread
+                    // carry/borrow on. (Verified by hand: with mm==0 and
+                    // borrow == 1^carry, uu==s, shifted==(s<<1)|carry, and
+                    // the borrow chain resolves to sNew==s with
+                    // carryOut==s>>63 and borrowOut==1^(s>>63).)
+                    if (mm == 0 and borrow == (1 ^ carry)) {
+                        carry = (s >> 63) & 1;
+                        borrow = 1 ^ carry;
+                        continue;
+                    }
                     const uu = s | mm;
                     const shifted = (s << 1) | carry;
                     var borrowOut: u64 = if (uu < shifted) 1 else 0;
@@ -970,55 +1360,61 @@ export fn solve(
                     const carryOut = (s >> 63) & 1;
                     var added = sNew & ~s;
                     if (added != 0) {
+                        // Ranks from OLD wordPop/blockPop (not yet updated
+                        // this row) + OLD word popcount below the bit.
+                        const base = rankSum(wordPop, blockPop, w);
                         while (added != 0) {
                             const lsb = added & (0 -% added);
                             const b: i32 = @intCast(@ctz(lsb));
                             const jj2 = (w << 6) + b;
-                            const r = basePop + popcnt(s & ((@as(u64, 1) << @as(u6, @intCast(b))) - 1)) + 1;
+                            const r = base + popcnt(s & ((@as(u64, 1) << @as(u6, @intCast(b))) - 1)) + 1;
                             // Ascending j: skip if this row already has a
                             // node at rank r (keep the first/smallest j).
                             if (recordNode(head, nodeI, nodeJ, nodePrev, &nodes, arenaCap, r, i, jj2, false) != 0) return -5;
                             added ^= lsb;
                         }
                     }
-                    // Cold path: only when the word actually changed. When
-                    // sNew == s the delta is 0 (the word stays out of the
-                    // dirty range, so a stale deltaArr entry is never read),
-                    // the S store is a no-op, and maxW cannot rise (s already
-                    // has bits in this word, so w <= maxW). basePop below
-                    // still needs popcnt(s) every word for later ranks.
                     if (sNew != s) {
                         const delta = popcnt(sNew) - popcnt(s);
-                        deltaArr[@intCast(w)] = delta;
                         if (delta != 0) {
-                            if (w < dirtyLo) dirtyLo = w;
-                            if (w > dirtyHi) dirtyHi = w;
+                            dirtyW[@intCast(dirtyN)] = w;
+                            dirtyD[@intCast(dirtyN)] = delta;
+                            dirtyN += 1;
+                            curL += delta;
                         }
                         S[@intCast(w)] = sNew;
-                        if (sNew != 0 and w > maxW) maxW = w;
-                    } else {
-                        // sNew == s, so delta is 0: overwrite deltaArr[w]
-                        // with 0 so a stale non-zero delta from an earlier
-                        // row is not re-applied by the applyLoop.
-                        deltaArr[@intCast(w)] = 0;
+                        if (sNew != 0) {
+                            if (w > maxW) maxW = w;
+                            // Keep maxJ exact (never stale-low) so Path 1's
+                            // fast path stays correct: if sNew has a bit
+                            // above maxJ, raise it.
+                            if ((w << 6) + 63 > maxJ) {
+                                const hb: i32 = (w << 6) + (63 - @clz(sNew));
+                                if (hb > maxJ) maxJ = hb;
+                            }
+                        }
                     }
-                    basePop += popcnt(s); // advance by OLD word popcount
                     carry = carryOut;
                     borrow = borrowOut;
                 }
-                // No band-exit needed (proven no-op in the WAT): apply the
-                // deferred Fenwick updates for the dirty range only.
-                w = dirtyLo;
-                while (w <= dirtyHi) : (w += 1) {
-                    const delta = deltaArr[@intCast(w)];
-                    if (delta != 0) fAdd(fenwick, W, w, delta);
+                // Apply the dirty stack to wordPop/blockPop (deferred so
+                // rankSum saw OLD counts all row). No deltaArr, no range
+                // scan: only changed words are touched.
+                var di: i32 = 0;
+                while (di < dirtyN) : (di += 1) {
+                    const dw = dirtyW[@intCast(di)];
+                    const dd = dirtyD[@intCast(di)];
+                    wordPop[@intCast(dw)] += dd;
+                    blockPop[@intCast(dw >> 4)] += dd;
                 }
             }
         }
     }
 
     // L = popcount(S) = number of ranks.
-    const L = fSum(fenwick, W);
+    // curL is the exact total popcount of S = the LIS length (tracked
+    // incrementally in both paths; no Fenwick scan needed).
+    const L = curL;
 
     // --- Min-i backtracking: pairs (descending r, then reverse) ---
     var jBound: i32 = m2;
@@ -1032,8 +1428,9 @@ export fn solve(
             cur = nodePrev[@intCast(cur)];
         }
         if (best == -1) return -5; // should not happen; treat as fatal
-        pairs[@intCast(k * 2)] = origA[@intCast(nodeI[@intCast(best)])];
-        pairs[@intCast(k * 2 + 1)] = origB[@intCast(nodeJ[@intCast(best)])];
+        const pk: usize = @as(usize, @intCast(k)) * 2;
+        pairs[pk] = origA[@intCast(nodeI[@intCast(best)])];
+        pairs[pk + 1] = origB[@intCast(nodeJ[@intCast(best)])];
         jBound = nodeJ[@intCast(best)];
         k += 1;
     }
@@ -1326,20 +1723,37 @@ const Parser = struct {
     // Decodes a JSON string in place. self.cur must point at the opening
     // '"' on entry. Returns the decoded span (starting right after the
     // opening quote, in the same buffer) and leaves self.cur just past the
-    // closing '"'. Returns null on malformed input.
-    fn decodeString(self: *Parser) ?Span {
+    // closing '"'. Returns null on malformed input. When acc is non-null
+    // (the "old"/"new" values), the decoded bytes are also fed to the
+    // incremental line hasher, and a Line record is emitted every time a
+    // '\n' escape is decoded (plus a final partial line at the closing
+    // quote) — so the JSON decode, the line split, and the line hash
+    // happen in ONE pass instead of three (decodeString, countLines,
+    // splitLines).
+    fn decodeString(self: *Parser, acc: ?*LineAcc) ?Span {
+        // Whitespace may follow ':' (pretty-printed JSON); expect() only
+        // skips it before the ':', so skip it here before the opening '"'.
+        self.skipWs();
         if (@intFromPtr(self.cur) >= @intFromPtr(self.end) or self.cur[0] != '"') return null;
         const contentStart = self.cur + 1;
+        if (acc) |a| a.startString(contentStart);
         var dst = contentStart;
         var src = contentStart;
         while (true) {
             const sp = findSpecial(src, self.end);
             const runLen = @intFromPtr(sp) - @intFromPtr(src);
-            @memcpy(dst[0..runLen], src[0..runLen]);
+            // dst == src before the first escape (and dst < src after it),
+            // so @memcpy is strict UB here (llvm.memcpy is noalias) and a
+            // wasteful self-copy on unescaped prefixes. copyForwards
+            // handles the overlap, and skipping it when dst == src drops
+            // the copy entirely.
+            if (dst != src and runLen > 0) std.mem.copyForwards(u8, dst[0..runLen], src[0..runLen]);
+            if (acc) |a| a.feedBytes(dst[0..runLen]);
             dst += runLen;
             src = sp;
             if (@intFromPtr(src) >= @intFromPtr(self.end)) return null;
             if (src[0] == '"') {
+                if (acc) |a| a.endString(dst) catch return null;
                 self.cur = src + 1;
                 return .{ .ptr = contentStart, .len = @intCast(@intFromPtr(dst) - @intFromPtr(contentStart)) };
             }
@@ -1348,6 +1762,9 @@ const Parser = struct {
             if (@intFromPtr(src) >= @intFromPtr(self.end)) return null;
             const e = src[0];
             src += 1;
+            // The bytes this escape writes (w0..dst); fed to the line
+            // hasher below, uniformly for every escape kind.
+            const w0 = dst;
             switch (e) {
                 '"' => { dst[0] = '"'; dst += 1; },
                 '\\' => { dst[0] = '\\'; dst += 1; },
@@ -1364,17 +1781,18 @@ const Parser = struct {
                         // surrogate when one is there; otherwise keep the
                         // lone unit (WTF-8) and leave the next escape
                         // unconsumed.
+                        var paired = false;
                         if (@intFromPtr(src) + 6 <= @intFromPtr(self.end) and src[0] == '\\' and src[1] == 'u') {
                             if (peekHex4(src + 2, self.end)) |lo| {
                                 if (lo >= 0xDC00 and lo <= 0xDFFF) {
                                     src += 6;
                                     const cpoint: u32 = 0x10000 + (@as(u32, cp - 0xD800) << 10) + @as(u32, lo - 0xDC00);
                                     dst += utf8Encode(cpoint, dst);
-                                    continue;
+                                    paired = true;
                                 }
                             }
                         }
-                        dst += utf8Encode(cp, dst);
+                        if (!paired) dst += utf8Encode(cp, dst);
                     } else {
                         // BMP code point, or a lone low surrogate (which
                         // utf8Encode renders as its WTF-8 form).
@@ -1383,30 +1801,122 @@ const Parser = struct {
                 },
                 else => return null,
             }
+            if (acc) |a| {
+                a.feedBytes(w0[0..(@intFromPtr(dst) - @intFromPtr(w0))]);
+                // In JSON every newline is an escape, and the decoded line
+                // ends here — whether the escape was '\n' or '\u000a' /
+                // '\u000A' (both write exactly one 0x0A byte). Checking the
+                // decoded byte (not the escape letter) catches both.
+                if (@intFromPtr(dst) - @intFromPtr(w0) == 1 and w0[0] == 0x0A) a.endLine(dst) catch return null;
+            }
         }
     }
 };
 
 // Number of lines splitLines would produce for this byte range.
-fn countLines(s: Span) u32 {
-    var count: u32 = 0;
-    var i: usize = 0;
-    const nl: @Vector(16, u8) = @splat('\n');
-    while (i + 16 <= s.len) : (i += 16) {
-        const chunk = loadVec16(s.ptr + i);
-        const m: u16 = @bitCast(chunk == nl);
-        count += @as(u32, @popCount(m));
-    }
-    while (i < s.len) : (i += 1) {
-        if (s.ptr[i] == '\n') count += 1;
-    }
-    if (s.len > 0 and s.ptr[s.len - 1] != '\n') count += 1;
-    return count;
-}
-
 fn hexDigit(d: u32) u8 {
     return if (d < 10) @intCast('0' + d) else @intCast('a' + d - 10);
 }
+
+// Emits bytes[i] as JSON (one byte, or a 3-byte CESU-8 lone surrogate
+// re-escaped as \udXXX). Returns the next index, or null on overflow.
+// This is the exact JSON.stringify escaping rule, shared by
+// emitJsonString() and the streaming JsonWriter below.
+fn emitJsonByte(w: *Writer, bytes: []const u8, i: usize) ?usize {
+    const c = bytes[i];
+    switch (c) {
+        '"' => { if (!w.put("\\\"")) return null; return i + 1; },
+        '\\' => { if (!w.put("\\\\")) return null; return i + 1; },
+        0x08 => { if (!w.put("\\b")) return null; return i + 1; },
+        0x09 => { if (!w.put("\\t")) return null; return i + 1; },
+        0x0A => { if (!w.put("\\n")) return null; return i + 1; },
+        0x0C => { if (!w.put("\\f")) return null; return i + 1; },
+        0x0D => { if (!w.put("\\r")) return null; return i + 1; },
+        0xED => {
+            if (i + 2 < bytes.len and bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF and
+                bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF)
+            {
+                const sv: u32 = 0xD000 | (@as(u32, bytes[i + 1] & 0x3F) << 6) | @as(u32, bytes[i + 2] & 0x3F);
+                if (!w.put("\\u")) return null;
+                if (!w.putByte('d')) return null;
+                if (!w.putByte(hexDigit((sv >> 8) & 0xF))) return null;
+                if (!w.putByte(hexDigit((sv >> 4) & 0xF))) return null;
+                if (!w.putByte(hexDigit(sv & 0xF))) return null;
+                return i + 3;
+            } else {
+                if (!w.putByte(c)) return null;
+                return i + 1;
+            }
+        },
+        else => {
+            if (c < 0x20) {
+                if (!w.put("\\u00")) return null;
+                if (!w.putByte(hexDigit(@as(u32, c >> 4)))) return null;
+                if (!w.putByte(hexDigit(@as(u32, c & 0xF)))) return null;
+                return i + 1;
+            } else {
+                if (!w.putByte(c)) return null;
+                return i + 1;
+            }
+        },
+    }
+}
+
+// A Writer that JSON-escapes on the fly (same put/putByte/putU32 API as
+// Writer, so the patch emitter below works unchanged for both). put()
+// scans 16 bytes at a time with SIMD128 for bytes needing an escape
+// (", \, < 0x20, 0xED) and bulk-copies clean runs; the first chunk
+// containing a special byte (and everything after it) falls back to the
+// scalar per-byte escaper. Line bytes always arrive whole in one put(),
+// so a 3-byte surrogate sequence is never split across calls.
+const JsonWriter = struct {
+    w: *Writer,
+
+    fn put(self: *JsonWriter, bytes: []const u8) bool {
+        var i: usize = 0;
+        while (i + 16 <= bytes.len) : (i += 16) {
+            const chunk = loadVec16(bytes.ptr + i);
+            const q: @Vector(16, u8) = @splat('"');
+            const bs: @Vector(16, u8) = @splat('\\');
+            const lo: @Vector(16, u8) = @splat(0x20);
+            const ed: @Vector(16, u8) = @splat(0xED);
+            const m: u16 = @bitCast((chunk == q) | (chunk == bs) | (chunk < lo) | (chunk == ed));
+            if (m == 0) {
+                if (!self.w.put(bytes[i..][0..16])) return false;
+            } else {
+                break;
+            }
+        }
+        while (i < bytes.len) {
+            i = emitJsonByte(self.w, bytes, i) orelse return false;
+        }
+        return true;
+    }
+
+    fn putByte(self: *JsonWriter, c: u8) bool {
+        // Single byte (op, digit, space, newline): escape via the same
+        // per-byte rule. 0xED never arrives here (only whole lines carry
+        // it, via put()), and a truncated sequence would copy raw.
+        const tmp = [1]u8{c};
+        return (emitJsonByte(self.w, &tmp, 0) orelse return false) == 1;
+    }
+
+    fn putU32(self: *JsonWriter, v: u32) bool {
+        var buf: [10]u8 = undefined;
+        var tmp = v;
+        var n: usize = 0;
+        if (tmp == 0) return self.putByte('0');
+        while (tmp > 0) : (tmp /= 10) {
+            buf[n] = @intCast('0' + (tmp % 10));
+            n += 1;
+        }
+        while (n > 0) {
+            n -= 1;
+            if (!self.putByte(buf[n])) return false;
+        }
+        return true;
+    }
+};
 
 // Appends a JSON string literal (quotes + escapes) for the given bytes.
 // Follows JSON.stringify exactly: only " \ and control chars are escaped
@@ -1417,43 +1927,7 @@ fn emitJsonString(w: *Writer, bytes: []const u8) bool {
     if (!w.putByte('"')) return false;
     var i: usize = 0;
     while (i < bytes.len) {
-        const c = bytes[i];
-        switch (c) {
-            '"' => { if (!w.put("\\\"")) return false; i += 1; },
-            '\\' => { if (!w.put("\\\\")) return false; i += 1; },
-            0x08 => { if (!w.put("\\b")) return false; i += 1; },
-            0x09 => { if (!w.put("\\t")) return false; i += 1; },
-            0x0A => { if (!w.put("\\n")) return false; i += 1; },
-            0x0C => { if (!w.put("\\f")) return false; i += 1; },
-            0x0D => { if (!w.put("\\r")) return false; i += 1; },
-            0xED => {
-                if (i + 2 < bytes.len and bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF and
-                    bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF)
-                {
-                    const s: u32 = 0xD000 | (@as(u32, bytes[i + 1] & 0x3F) << 6) | @as(u32, bytes[i + 2] & 0x3F);
-                    if (!w.put("\\u")) return false;
-                    if (!w.putByte('d')) return false;
-                    if (!w.putByte(hexDigit((s >> 8) & 0xF))) return false;
-                    if (!w.putByte(hexDigit((s >> 4) & 0xF))) return false;
-                    if (!w.putByte(hexDigit(s & 0xF))) return false;
-                    i += 3;
-                } else {
-                    if (!w.putByte(c)) return false;
-                    i += 1;
-                }
-            },
-            else => {
-                if (c < 0x20) {
-                    if (!w.put("\\u00")) return false;
-                    if (!w.putByte(hexDigit(@as(u32, c >> 4)))) return false;
-                    if (!w.putByte(hexDigit(@as(u32, c & 0xF)))) return false;
-                    i += 1;
-                } else {
-                    if (!w.putByte(c)) return false;
-                    i += 1;
-                }
-            },
-        }
+        i = emitJsonByte(w, bytes, i) orelse return false;
     }
     if (!w.putByte('"')) return false;
     return true;
@@ -1484,8 +1958,14 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
         }
         first = false;
         if (!p.expect('{')) return -3;
+        // Fresh bump heap for this case (also clears the fused-prepare
+        // flag). The line records decoded below live in it, so it must
+        // run BEFORE the old/new strings are decoded.
+        beginCase();
         var oldSpan: ?Span = null;
         var newSpan: ?Span = null;
+        var accA = LineAcc{ .alloc = bumpAllocator() };
+        var accB = LineAcc{ .alloc = bumpAllocator() };
         var firstKey = true;
         while (true) {
             p.skipWs();
@@ -1499,7 +1979,7 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
                 p.skipWs();
             }
             firstKey = false;
-            const key = p.decodeString() orelse return -3;
+            const key = p.decodeString(null) orelse return -3;
             if (!p.expect(':')) return -3;
             if (key.len == 5 and std.mem.eql(u8, key.ptr[0..key.len], "input")) {
                 if (!p.expect('{')) return -3;
@@ -1516,12 +1996,12 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
                         p.skipWs();
                     }
                     firstInner = false;
-                    const ikey = p.decodeString() orelse return -3;
+                    const ikey = p.decodeString(null) orelse return -3;
                     if (!p.expect(':')) return -3;
                     if (ikey.len == 3 and std.mem.eql(u8, ikey.ptr[0..3], "old")) {
-                        oldSpan = p.decodeString() orelse return -3;
+                        oldSpan = p.decodeString(&accA) orelse return -3;
                     } else if (ikey.len == 3 and std.mem.eql(u8, ikey.ptr[0..3], "new")) {
-                        newSpan = p.decodeString() orelse return -3;
+                        newSpan = p.decodeString(&accB) orelse return -3;
                     } else {
                         if (!p.skipValue()) return -3;
                     }
@@ -1537,7 +2017,7 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
         }
         // Identical texts: header-only patch, no split/intern needed.
         if (oldS.len == newS.len and bytesEql(oldS.ptr[0..oldS.len], newS.ptr[0..newS.len])) {
-            const nLines = countLines(oldS);
+            const nLines: u32 = @intCast(accA.lines.items.len);
             var hdr: [128]u8 = undefined;
             var hb = Writer{ .ptr = &hdr, .cap = 128 };
             if (!hb.put("makefun-diff/1 old=")) return -1;
@@ -1549,29 +2029,30 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
             caseIndex += 1;
             continue;
         }
-        // Full pipeline for this case.
-        beginCase();
-        const nLines = countLines(oldS);
-        const mLines = countLines(newS);
+        // Full pipeline for this case (beginCase already ran above, so
+        // the decoded line records are live in the bump heap). The lines
+        // and their hashes come straight out of the JSON decoder: no
+        // countLines, no splitLines, no lineHash re-read. buildPatchJson
+        // streams the JSON-escaped patch straight into the output: no
+        // patchBuf allocation and no second pass over the patch bytes.
         const hdrBuf = bumpAlloc(24, 4) orelse return -2;
         const hdrPtr: [*]i32 = @ptrCast(@alignCast(hdrBuf));
-        const idsBytes = (@as(usize, nLines) + @as(usize, mLines)) * 4;
+        const idsBytes = (@as(usize, accA.lines.items.len) + @as(usize, accB.lines.items.len)) * 4;
         const idsBuf = bumpAlloc(idsBytes, 4) orelse return -2;
         const idsPtr: [*]i32 = @ptrCast(@alignCast(idsBuf));
-        const rc = prepare(oldS.ptr, oldS.len, newS.ptr, newS.len, hdrPtr, idsPtr);
+        const rc = prepareFromLines(accA.lines.items, accA.hashes.items, accB.lines.items, accB.hashes.items, hdrPtr, idsPtr);
         if (rc != 0) return rc;
         const n2: i32 = hdrPtr[4];
         const m2: i32 = hdrPtr[5];
-        const outPairs: i32 = 2 * (n2 + m2) + 16;
+        const outPairs64 = (@as(i64, n2) + @as(i64, m2)) * 2 + 16;
+        if (outPairs64 > std.math.maxInt(i32)) return -2;
+        const outPairs: i32 = @intCast(outPairs64);
         const runsBuf = bumpAlloc(@as(usize, @intCast(outPairs)) * 8, 4) orelse return -2;
         const runsPtr: [*]i32 = @ptrCast(@alignCast(runsBuf));
         const wrc = solve(idsPtr, idsPtr + @as(usize, @intCast(n2)), n2, m2, runsPtr, 0, outPairs);
         if (wrc < 0) return wrc;
-        const patchCap: u32 = oldS.len + newS.len + 1024 * 1024;
-        const patchBuf = bumpAlloc(patchCap, 1) orelse return -2;
-        const plen = buildPatch(runsPtr, @intCast(wrc), patchBuf, patchCap);
-        if (plen < 0) return plen;
-        if (!emitJsonString(&w, patchBuf[0..@intCast(plen)])) return -1;
+        const brc = buildPatchJson(&w, runsPtr, @intCast(wrc));
+        if (brc < 0) return brc;
         caseIndex += 1;
     }
     if (!w.putByte(']')) return -1;

@@ -1,14 +1,20 @@
 // Per-case fallback for the diff-speed entry (CommonJS, lazily required).
 //
 // Only loaded when the direct-JSON processAll path in run.cjs cannot run.
-// Contains the per-case fused pipeline (prepare -> solve -> buildPatch) plus
-// the pure-JS Myers pipeline (diffPatch/editRuns) used when WASM cannot run.
-// The WASM module is the raw diff.wasm next to this file (no Base64).
+// Contains the pure-JS Myers pipeline (diffPatch/editRuns), whose search
+// runs in the WASM engine via wasmRuns when the module loads, and falls
+// back to the JS recurrence when it cannot. The WASM module is the raw
+// diff.wasm next to this file (no Base64).
 //
-// Lone-surrogate note: fusedPatch encodes texts with TextEncoder, which
-// collapses a lone UTF-16 surrogate to U+FFFD. run() therefore skips the
-// fused path for texts containing a lone surrogate and uses the pure-JS
-// diffPatch instead, which operates on the original JS strings and is exact
+// Revision 10: the old per-case fusedPatch (prepare -> solve -> buildPatch)
+// is deleted — revision 9 dropped prepare/buildPatch from the lean
+// module's exports, so fusedPatch threw a TypeError on inst.prepare for
+// every fallback case (masked by its catch, so run() silently paid one
+// wasted exception per case before reaching diffPatch).
+//
+// Lone-surrogate note: diffPatch operates on the original JS strings (and
+// wasmRuns on integer ids), so no TextEncoder ever touches the texts and
+// lone surrogates stay exact — no lossy path exists in this file anymore
 // (verified against processAll on the 100-case lone-surrogate differential).
 'use strict';
 
@@ -67,7 +73,7 @@ function wasmRuns(a, b, inst = fusedInstance()) {
     const outPairs = 2 * (n + m) + 16;
     // The Zig module's static data and bump heap live at the low end, so
     // the id arrays go at a 64 MiB base (Rev 9: raised from 16 MiB so a
-    // case that overflowed the main path's 16 MiB INPUT_OFF does not fail
+    // case that overflowed the main path's 12 MiB INPUT_OFF does not fail
     // again here); setLimit bounds the bump allocator there so the engine
     // scratch can never overwrite them. (The engine ignores the scratch
     // pointer and allocates from the bump heap.)
@@ -103,55 +109,6 @@ function growMem(mem, bytes) {
     try { mem.grow(need - cur); } catch { return false; }
   }
   return true;
-}
-
-/** The full patch via the fused single Zig module (prepare -> solve ->
- * buildPatch, one module, one memory), or null to fall back to the JS pipeline. */
-function fusedPatch(oldText, newText, inst = fusedInstance()) {
-  if (inst === null) return null;
-  try {
-    const enc = new TextEncoder();
-    const dec = new TextDecoder();
-    const a = enc.encode(oldText);
-    const b = enc.encode(newText);
-    // Layout in the fused memory (high fixed base: the module's own bump
-    // allocator and static data live at the low end). Spacing is sized from
-    // the actual inputs so a large case can never overlap a neighbour.
-    const BASE = 64 * 1024 * 1024;
-    const align = (x) => (x + 63) & ~63;
-    const oldPtr = BASE;
-    const newPtr = oldPtr + align(a.length + 64);
-    const hdrPtr = newPtr + align(b.length + 64);
-    const idsPtr = hdrPtr + 64;
-    // The patch is at most both texts plus a header per hunk; reserve both
-    // lengths plus 1 MiB. The runs buffer sits just past the id arrays.
-    const outCap = a.length + b.length + 1024 * 1024;
-    const outPtr = idsPtr + align((a.length + b.length) * 4 + 64) + align(16 * 1024 * 1024);
-    if (!growMem(inst.memory, outPtr + outCap)) { dropFusedInstance(); return null; }
-    const zU8 = new Uint8Array(inst.memory.buffer);
-    zU8.set(a, oldPtr);
-    zU8.set(b, newPtr);
-    inst.beginCase();
-    inst.setLimit(BASE);
-    const rc = inst.prepare(oldPtr, a.length, newPtr, b.length, hdrPtr, idsPtr);
-    if (rc !== 0) { dropFusedInstance(); return null; }
-    const hdr = new Int32Array(inst.memory.buffer, hdrPtr, 6);
-    const n2 = hdr[4];
-    const m2 = hdr[5];
-    // The engine runs in-module on the id arrays (no copying between modules).
-    const outPairs = 2 * (n2 + m2) + 16;
-    const runsPtr = idsPtr + align((n2 + m2) * 4 + 64);
-    if (!growMem(inst.memory, runsPtr + outPairs * 8 + 1024 * 1024)) { dropFusedInstance(); return null; }
-    const wrc = inst.solve(idsPtr, idsPtr + n2 * 4, n2, m2, runsPtr, 0, outPairs);
-    if (wrc < 0) { dropFusedInstance(); return null; }
-    const plen = inst.buildPatch(runsPtr, wrc, outPtr, outCap);
-    if (plen < 0) { dropFusedInstance(); return null; }
-    if (inst.memory.buffer.byteLength > 256 * 1024 * 1024) dropFusedInstance();
-    return dec.decode(new Uint8Array(inst.memory.buffer, outPtr, plen));
-  } catch {
-    dropFusedInstance();
-    return null;
-  }
 }
 
 /** Split a text into lines, each with its "\n" (the last one without, when the text does not end in one). */
@@ -386,32 +343,15 @@ function diffPatch(oldText, newText) {
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
-/** Direct-JSON path: feed the raw input JSON bytes straight into the fused
- * module's processAll, which parses, diffs every case and writes the
- * complete answers.json bytes. Returns a Uint8Array of the output, or null
- * if processAll cannot run (the caller falls back to per-case run()).
- * The in-place decode destroys the input inside WASM memory, so the caller
- * must keep its own copy (the file buffer) for the fallback path. */
-
-// A lone UTF-16 surrogate: a high surrogate not followed by a low one, or a
-// low surrogate not preceded by a high one. Valid pairs are fine for
-// TextEncoder; only lone ones collapse to U+FFFD.
-const LONE_SURROGATE = /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/;
-function hasLoneSurrogate(s) {
-  return LONE_SURROGATE.test(s);
-}
-
-
-function run(input, inst) {
+function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  // Revision 6: the fused single Zig module does prepare -> solve ->
-  // buildPatch in one memory; the JS pipeline below is the fallback if it
-  // cannot run.
-  // A lone surrogate collapses to U+FFFD under TextEncoder, so the fused
-  // path is lossy for such texts; the pure-JS path is exact for them.
-  const lossy = hasLoneSurrogate(input.old) || hasLoneSurrogate(input.new);
-  return (lossy ? null : fusedPatch(input.old, input.new, inst)) ?? diffPatch(input.old, input.new);
+  // Revision 10: straight to diffPatch (the old fusedPatch is deleted —
+  // it threw on inst.prepare for every case). diffPatch runs the search
+  // in the WASM engine via wasmRuns when the module loads, else the JS
+  // recurrence; both operate on JS strings / integer ids, so no
+  // TextEncoder ever touches the texts and lone surrogates stay exact.
+  return diffPatch(input.old, input.new);
 }
 module.exports = { FORMAT, CONTEXT, diffPatch, run };

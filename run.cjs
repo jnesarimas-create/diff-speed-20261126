@@ -8,13 +8,14 @@
 //
 // Memory layout (tight, pre-sized, zero memory.grow on the practice set):
 //   [__heap_base, INPUT_OFF)  bump heap for prepare/solve scratch. Measured
-//     peak use on the practice set is ~11.2 MiB (fails at 11, works at
-//     11.5), so INPUT_OFF = 16 MiB leaves ~5 MiB headroom for larger hidden
-//     cases. Rev 9 measured this explicitly: lowering to 12 MiB would leave
-//     under 1 MiB of headroom, and the ~18-20 MiB total target would need
-//     INPUT_OFF ~8-9 MiB, which fails on practice — so 16 MiB stays.
+//     peak use on the practice set is ~7 MiB (works at 7, fails at 6.5),
+//     so INPUT_OFF = 12 MiB leaves ~5 MiB headroom for larger hidden
+//     cases. Rev 10 cut the peak from ~11.2 MiB (SlotTable pop, smaller
+//     capHint, 16-byte Line/Slot, m2+2 counts), which is what makes 12 MiB
+//     safe now — rev 9 measured 11.2 MiB and correctly kept 16 MiB then.
 //     Untouched headroom pages cost nothing (V8 demand-pages WASM memory),
-//     so a lower INPUT_OFF would save no measurable time anyway.
+//     so a lower INPUT_OFF saves no measurable time by itself; the win is
+//     the smaller total footprint (~22 MiB vs ~27 MiB).
 //     processAll bounds the heap at inPtr itself, so scratch can never
 //     overwrite the input.
 //   [INPUT_OFF, ...)          the raw input JSON (read in place; the decoder
@@ -48,7 +49,7 @@ function loadWasm() {
   mem = inst.memory;
 }
 
-const INPUT_OFF = 16 * 1024 * 1024;
+const INPUT_OFF = 12 * 1024 * 1024;
 const align = (x) => (x + 63) & ~63;
 
 function growMem(bytes) {
@@ -60,6 +61,19 @@ function growMem(bytes) {
   return true;
 }
 
+/** Writes answers.json, creating the output dir only if it is missing
+    (Rev 10: mkdirSync ran unconditionally on every run before). */
+function writeAnswers(bytes) {
+  const outPath = path.join(OUTPUT_DIR, 'answers.json');
+  try {
+    fs.writeFileSync(outPath, bytes);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+    fs.writeFileSync(outPath, bytes);
+  }
+}
+
 /** Per-case fallback: parse the JSON in JS and diff each case. */
 function fallback(inPath) {
   // Drop the WASM instance/memory first so the fallback does not
@@ -69,8 +83,7 @@ function fallback(inPath) {
   const { run } = require('./fallback.cjs');
   const cases = JSON.parse(fs.readFileSync(inPath, 'utf8'));
   const answers = cases.map((c) => run(c.input));
-  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-  fs.writeFileSync(path.join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+  writeAnswers(JSON.stringify(answers));
 }
 
 function main() {
@@ -89,29 +102,34 @@ function main() {
     const outPtr = inPtr + align(inLen + 64);
     let outCap = Math.max(1024 * 1024, Math.floor(inLen / 4));
     const maxOutCap = 4 * inLen + 1024 * 1024;
-    for (;;) {
-      if (!growMem(outPtr + outCap)) return fallback(inPath);
-      // Read the input straight into WASM memory (pread-style: the position
-      // argument leaves the fd offset alone, so a retry re-reads from 0).
-      let read = 0;
-      while (read < inLen) {
-        const n = fs.readSync(fd, new Uint8Array(mem.buffer, inPtr + read, inLen - read), 0, inLen - read, read);
-        if (n === 0) throw new Error('diff-speed: short read on cases.json');
-        read += n;
+    // Rev 10: any WASM trap (or short read) inside the loop falls back
+    // to the per-case path instead of crashing the process.
+    try {
+      for (;;) {
+        if (!growMem(outPtr + outCap)) return fallback(inPath);
+        // Read the input straight into WASM memory (pread-style: the position
+        // argument leaves the fd offset alone, so a retry re-reads from 0).
+        let read = 0;
+        while (read < inLen) {
+          const n = fs.readSync(fd, new Uint8Array(mem.buffer, inPtr + read, inLen - read), 0, inLen - read, read);
+          if (n === 0) throw new Error('diff-speed: short read on cases.json');
+          read += n;
+        }
+        const ret = inst.processAll(inPtr, inLen, outPtr, outCap);
+        if (ret >= 0) {
+          writeAnswers(new Uint8Array(mem.buffer, outPtr, ret));
+          return;
+        }
+        // -1: output too small — double the cap and retry (the in-place decode
+        // destroyed the input, so the loop re-reads it from the file).
+        if (ret === -1 && outCap < maxOutCap) {
+          outCap = Math.min(maxOutCap, outCap * 2);
+          continue;
+        }
+        // -2 (alloc) / -3 (malformed) / cap exhausted: per-case fallback.
+        return fallback(inPath);
       }
-      const ret = inst.processAll(inPtr, inLen, outPtr, outCap);
-      if (ret >= 0) {
-        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-        fs.writeFileSync(path.join(OUTPUT_DIR, 'answers.json'), new Uint8Array(mem.buffer, outPtr, ret));
-        return;
-      }
-      // -1: output too small — double the cap and retry (the in-place decode
-      // destroyed the input, so the loop re-reads it from the file).
-      if (ret === -1 && outCap < maxOutCap) {
-        outCap = Math.min(maxOutCap, outCap * 2);
-        continue;
-      }
-      // -2 (alloc) / -3 (malformed) / cap exhausted: per-case fallback.
+    } catch {
       return fallback(inPath);
     }
   } finally {

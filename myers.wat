@@ -44,7 +44,7 @@
       (then
         (if (i32.gt_s (local.get $x) (i32.const 0))
           (then
-            (if (i32.eq (local.get $outCap) (i32.const 0)) (then (return (i32.const -4))))
+            (if (i32.le_s (local.get $outCap) (i32.const 0)) (then (return (i32.const -4))))
             (i32.store (local.get $out) (i32.const 0))
             (i32.store (i32.add (local.get $out) (i32.const 4)) (local.get $x))
             (return (i32.const 1))
@@ -69,6 +69,9 @@
         (local.set $pages (i32.div_u (i32.add (local.get $need) (i32.const 65535)) (i32.const 65536)))
         (if (i32.gt_u (local.get $pages) (memory.size))
           (then
+            ;; beyond the 16,384-page (1 GiB) cap: fail cleanly instead of clamping
+            ;; the grow and storing past the end of linear memory
+            (if (i32.gt_u (local.get $pages) (i32.const 16384)) (then (return (i32.const -2))))
             ;; growBy = min(max(pages - size, 256), 16384 - size)
             (local.set $growBy (i32.sub (local.get $pages) (memory.size)))
             (if (i32.lt_s (local.get $growBy) (i32.const 256))

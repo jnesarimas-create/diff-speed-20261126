@@ -18,15 +18,24 @@ The reference spends its time allocating one path object per Myers cell
 (~7M cells per practice case). This entry removes that cost:
 
 - Lines are interned to integer ids once (`Map<string, number>`), so every
-  comparison in the search is a single integer compare.
+  comparison in the search is a single integer compare. The common prefix
+  and suffix are stripped on the raw lines first, so lines that never enter
+  the search are never interned.
 - The Myers search itself runs in a tiny embedded WebAssembly module
-  (`myers.wat`, 1218 bytes compiled) over `Int32Array` V rows, keeping the
+  (`myers.wat`, 1231 bytes compiled) over `Int32Array` V rows, keeping the
   full trace for one backtracking pass. The WASM carries the previous row's
   value forward instead of re-loading it, merges runs during backtracking,
   sizes its out region from the inputs and bounds-checks the backtrack
   against it (returning an error instead of overflowing into the trace),
   and grows its memory in 16 MiB chunks instead of reserving 64 MiB up
-  front.
+  front. One WASM instance is reused across calls for speed, but it is
+  dropped whenever a call fails or leaves it holding more than 256 MiB:
+  WebAssembly memory can never shrink, so a long-lived instance that grew
+  toward the 1 GiB cap would otherwise pin that memory underneath the JS
+  fallback's own trace (measured peak RSS on a 12,000-line disjoint case:
+  1,180 MiB with the drop, 2,205 MiB without it). A fresh instance per
+  call was tried and rejected — freeing a grown instance on every call
+  cost ~1.5x in GC churn.
 - A pure-JavaScript implementation of the identical recurrence is kept in
   `solve.js` (`editRuns`) as a fallback if WebAssembly is unavailable or
   the WASM call reports an error.
@@ -59,12 +68,12 @@ The reference spends its time allocating one path object per Myers cell
   25,000 lines in ~15–60 ms (past the ~23,170-line point where the old code
   ran the full O(D²) search and could exhaust memory).
 - Speed on this machine (Node 24.22.1 — see the note below — 1 CPU, median
-  of 5 runs per case, re-measured 2026-11-28): **4.7–6.3x per case**
-  (mine 57–78 ms vs baseline 308–415 ms CPU) and **4.3–5.2x end-to-end**
-  in-process (mine 264–301 ms vs baseline 1,286–1,373 ms CPU over the 4
-  practice cases). Cold process wall time including Node startup and TS
-  stripping: mine 0.52–0.65 s vs baseline 1.72–1.75 s (~2.7–3.3x; the gap
-  is the fixed startup cost both pay).
+  of 5 runs per case, re-measured 2026-11-28 after the second revision):
+  **4.7–5.5x per case** (mine 56–76 ms vs baseline 284–384 ms CPU) and
+  **4.7–4.9x end-to-end** in-process (mine 275–287 ms vs baseline
+  1,337–1,347 ms CPU over the 4 practice cases). Cold process wall time
+  including Node startup and TS stripping: mine 0.52–0.65 s vs baseline
+  1.72–1.75 s (~2.7–3.3x; the gap is the fixed startup cost both pay).
 
 ## Honest limits
 
@@ -81,12 +90,14 @@ The reference spends its time allocating one path object per Myers cell
   (carry-forward loads) measured only ~1.02x.
 - **Very large edit distances are not linear-space.** The WASM fails
   cleanly (error → JS fallback) instead of corrupting when its 1 GiB
-  memory cap is hit, and the JS fallback handles an 8,000-line disjoint
-  pair (~512 MiB trace) and a 12,000-line disjoint pair (D≈24,000) on a
-  6 GiB machine. In the grader's 1,024 MiB container, inputs with
-  D ≳ 23,170 would still exhaust memory in the JS fallback (no
-  Hirschberg/linear-space fallback is implemented). The practice and final
-  sets have D ≈ 3,500–4,000, ~6x below that cliff.
+  memory cap is hit — the grow path now checks the 16,384-page cap before
+  clamping, so it returns -2 rather than trapping — and the grown instance
+  is dropped before the fallback allocates. A 12,000-line disjoint pair
+  (D≈24,000) completes on a 6 GiB machine in ~22 s with peak RSS 1,180
+  MiB. In the grader's 1,024 MiB container, inputs with D ≳ 23,170 would
+  still exhaust memory in the JS fallback (no Hirschberg/linear-space
+  fallback is implemented). The practice and final sets have D ≈ 3,500–
+  4,000, ~6x below that cliff.
 - **Node version:** timings above were measured on Node 24.22.1; the
   grader runs Node 22.23.4. Node 22 is not available on this machine, so
   the numbers are indicative, not grader-measured.

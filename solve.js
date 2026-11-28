@@ -11,7 +11,7 @@
 //
 // Speed comes from removing the reference's per-cell object allocations: lines are
 // interned to integer ids once (Map<string, number>), and the Myers search itself
-// runs in a tiny embedded WebAssembly module (myers.wat, 1218 bytes, compiled from
+// runs in a tiny embedded WebAssembly module (myers.wat, 1231 bytes, compiled from
 // the same recurrence) on Int32Array rows, keeping the full V trace for a single
 // backtracking pass. The WASM carries the previous row's value forward instead of
 // re-loading it, merges runs during backtracking (so the out region holds at most
@@ -31,23 +31,42 @@ const DELETE = 1;
 const INSERT = 2;
 
 /** The Myers WASM module (base64), compiled from myers.wat with wabt. */
-const WASM_B64 = 'AGFzbQEAAAABDAFgB39/f39/f38BfwMCAQAFBgEBEICAAQcSAgZtZW1vcnkCAAVzb2x2ZQAACokJAYYJAR1/QQAhBwJAA0AgByACTg0BIAcgA04NASAAIAdBAnRqKAIAIAEgB0ECdGooAgBHDQEgB0EBaiEHDAALCyAFIAc2AgAgByACTiAHIANOcQRAIAdBAEoEQCAGQQBGBEBBfA8LIARBADYCACAEQQRqIAc2AgBBAQ8LQQAPC0F/IRRBfyEVQQAhEkEBIQgCQANAIAggAiADakoNASASIRMgEiAIaiESIAUgEiAIQQFqakECdGohHCAcQf//A2pBgIAEbiEdIB0/AEsEQCAdPwBrISMgI0GAAkgEQEGAAiEjC0GAgAE/AGshHiAjIB5KBEAgHiEjCyAjQQBMBEBBfg8LICNAACEeIB5Bf0YEQEF+DwsLIAUgE0ECdGohHyAFIBJBAnRqISAgHygCACEMQX8hIUEAIQkCQANAIAkgCEoNASAJQQF0IAhrIQogISELIAkgCEYEQEF/IQwLIAtBf0cgCyACSHEhDSAMQX9HIAwgCmtBAWsgA0hxIQ4gDSAOcgRAIAtBfiANGyEPIAxBAWtBfiAOGyEQIAtBAWogDCAPIBBOGyERAkADQCARIAJODQEgESAKayADTg0BIAAgEUECdGooAgAgASARIAprQQJ0aigCAEcNASARQQFqIREMAAsLICAgETYCACARIAJOIBEgCmsgA05xBEAgCCEUIAkhFSASIRYMBQsFICBBfzYCAAsgIEEEaiEgIAwhISAJIAhBAWtIBEAgH0EEaiEfIB8oAgAhDAsgCUEBaiEJDAALCyAIQQFqIQgMAAsLIBRBf0YEQEF9DwtBACEbQX8hIiAUIQggFSEJIBYhEiAFIBIgCWpBAnRqKAIAIRcCQANAIAhBAEwNASASIAhrIRNBfyELIAlBAU4EQCAFIBMgCUEBa2pBAnRqKAIAIQsLQX8hDCAJIAhBAWtMBEAgBSATIAlqQQJ0aigCACEMCyAJQQF0IAhrIQogC0F/RyALIAJIcSENIAxBf0cgDCAKa0EBayADSHEhDiALQX4gDRshDyAMQQFrQX4gDhshECAPIBBOIRggC0EBaiAMIBgbIRkgFyAZayEaIBpBAEoEQCAiQQBGBEAgBCAbQQFrQQN0QQRqaiAEIBtBAWtBA3RBBGpqKAIAIBpqNgIABSAbIAZOBEBBfA8LIAQgG0EDdGpBADYCACAEIBtBA3RBBGpqIBo2AgAgG0EBaiEbQQAhIgsLICJBAUECIBgbRgRAIAQgG0EBa0EDdEEEamogBCAbQQFrQQN0QQRqaigCAEEBajYCAAUgGyAGTgRAQXwPCyAEIBtBA3RqQQFBAiAYGzYCACAEIBtBA3RBBGpqQQE2AgAgG0EBaiEbQQFBAiAYGyEiCyAYBEAgCUEBayEJIAshFwUgDCEXCyATIRIgCEEBayEIDAALCyAXQQBKBEAgIkEARgRAIAQgG0EBa0EDdEEEamogBCAbQQFrQQN0QQRqaigCACAXajYCAAUgGyAGTgRAQXwPCyAEIBtBA3RqQQA2AgAgBCAbQQN0QQRqaiAXNgIAIBtBAWohGwsLIBsL';
+const WASM_B64 = 'AGFzbQEAAAABDAFgB39/f39/f38BfwMCAQAFBgEBEICAAQcSAgZtZW1vcnkCAAVzb2x2ZQAACpYJAZMJAR1/QQAhBwJAA0AgByACTg0BIAcgA04NASAAIAdBAnRqKAIAIAEgB0ECdGooAgBHDQEgB0EBaiEHDAALCyAFIAc2AgAgByACTiAHIANOcQRAIAdBAEoEQCAGQQBMBEBBfA8LIARBADYCACAEQQRqIAc2AgBBAQ8LQQAPC0F/IRRBfyEVQQAhEkEBIQgCQANAIAggAiADakoNASASIRMgEiAIaiESIAUgEiAIQQFqakECdGohHCAcQf//A2pBgIAEbiEdIB0/AEsEQCAdQYCAAUsEQEF+DwsgHT8AayEjICNBgAJIBEBBgAIhIwtBgIABPwBrIR4gIyAeSgRAIB4hIwsgI0EATARAQX4PCyAjQAAhHiAeQX9GBEBBfg8LCyAFIBNBAnRqIR8gBSASQQJ0aiEgIB8oAgAhDEF/ISFBACEJAkADQCAJIAhKDQEgCUEBdCAIayEKICEhCyAJIAhGBEBBfyEMCyALQX9HIAsgAkhxIQ0gDEF/RyAMIAprQQFrIANIcSEOIA0gDnIEQCALQX4gDRshDyAMQQFrQX4gDhshECALQQFqIAwgDyAQThshEQJAA0AgESACTg0BIBEgCmsgA04NASAAIBFBAnRqKAIAIAEgESAKa0ECdGooAgBHDQEgEUEBaiERDAALCyAgIBE2AgAgESACTiARIAprIANOcQRAIAghFCAJIRUgEiEWDAULBSAgQX82AgALICBBBGohICAMISEgCSAIQQFrSARAIB9BBGohHyAfKAIAIQwLIAlBAWohCQwACwsgCEEBaiEIDAALCyAUQX9GBEBBfQ8LQQAhG0F/ISIgFCEIIBUhCSAWIRIgBSASIAlqQQJ0aigCACEXAkADQCAIQQBMDQEgEiAIayETQX8hCyAJQQFOBEAgBSATIAlBAWtqQQJ0aigCACELC0F/IQwgCSAIQQFrTARAIAUgEyAJakECdGooAgAhDAsgCUEBdCAIayEKIAtBf0cgCyACSHEhDSAMQX9HIAwgCmtBAWsgA0hxIQ4gC0F+IA0bIQ8gDEEBa0F+IA4bIRAgDyAQTiEYIAtBAWogDCAYGyEZIBcgGWshGiAaQQBKBEAgIkEARgRAIAQgG0EBa0EDdEEEamogBCAbQQFrQQN0QQRqaigCACAaajYCAAUgGyAGTgRAQXwPCyAEIBtBA3RqQQA2AgAgBCAbQQN0QQRqaiAaNgIAIBtBAWohG0EAISILCyAiQQFBAiAYG0YEQCAEIBtBAWtBA3RBBGpqIAQgG0EBa0EDdEEEamooAgBBAWo2AgAFIBsgBk4EQEF8DwsgBCAbQQN0akEBQQIgGBs2AgAgBCAbQQN0QQRqakEBNgIAIBtBAWohG0EBQQIgGBshIgsgGARAIAlBAWshCSALIRcFIAwhFwsgEyESIAhBAWshCAwACwsgF0EASgRAICJBAEYEQCAEIBtBAWtBA3RBBGpqIAQgG0EBa0EDdEEEamooAgAgF2o2AgAFIBsgBk4EQEF8DwsgBCAbQQN0akEANgIAIAQgG0EDdEEEamogFzYCACAbQQFqIRsLCyAbCw==';
 
-/** Lazily compiled WASM instance, or null when unavailable. */
+/** The compiled WASM module, cached once, and one instance reused across calls for
+    speed. WebAssembly linear memory can never shrink, so an instance that grew
+    toward the 1 GiB cap must not stay cached: it is dropped whenever a call fails
+    (so the JS fallback allocates without ~1 GiB pinned underneath it) and whenever
+    a successful call leaves it holding more than 256 MiB (so one large case does
+    not pin memory for all later cases). The next call then starts from a fresh
+    16-page instance built from the cached module. */
+let wasmMod = null;
 let wasm = null;
 let wasmTried = false;
 
 function wasmInstance() {
-  if (wasmTried) return wasm;
-  wasmTried = true;
+  if (wasm !== null) return wasm;
+  if (wasmMod === null) {
+    if (wasmTried) return null;
+    wasmTried = true;
+    try {
+      wasmMod = new WebAssembly.Module(Buffer.from(WASM_B64, 'base64'));
+    } catch {
+      wasmMod = null;
+      return null;
+    }
+  }
   try {
-    const bytes = Buffer.from(WASM_B64, 'base64');
-    const mod = new WebAssembly.Module(bytes);
-    wasm = new WebAssembly.Instance(mod, {}).exports;
+    wasm = new WebAssembly.Instance(wasmMod, {}).exports;
   } catch {
     wasm = null;
   }
   return wasm;
+}
+
+/** Drop the cached instance so its linear memory can be reclaimed. */
+function dropWasmInstance() {
+  wasm = null;
 }
 
 /** The runs of the edit script via WASM (same recurrence as editRuns), or null to fall back. */
@@ -72,20 +91,37 @@ function wasmRuns(a, b) {
     const INITIAL_RESERVE = 1024 * 1024;
     const needPages = Math.ceil((tracePtr + INITIAL_RESERVE) / 65536);
     const curPages = mem.buffer.byteLength / 65536;
-    if (needPages > curPages && mem.grow(needPages - curPages) === -1) return null;
+    if (needPages > curPages) {
+      // Memory.prototype.grow() throws RangeError on failure; it never returns -1.
+      try {
+        mem.grow(needPages - curPages);
+      } catch {
+        return null;
+      }
+    }
     const view = new Int32Array(mem.buffer);
     view.set(a, aPtr / 4);
     view.set(b, bPtr / 4);
     const rc = inst.solve(aPtr, bPtr, n, m, outPtr, tracePtr, outPairs);
-    if (rc < 0) return null;
+    if (rc < 0) {
+      // The instance may have grown toward the 1 GiB cap; drop it before the JS
+      // fallback allocates its own trace, or the two would stack past the
+      // container's memory limit.
+      dropWasmInstance();
+      return null;
+    }
     // Runs come back reversed and already merged; reverse them into order.
     const raw = new Int32Array(mem.buffer, outPtr, rc * 2);
     const runs = [];
     for (let i = rc - 1; i >= 0; i--) {
       runs.push({ kind: raw[i * 2], count: raw[i * 2 + 1] });
     }
+    // Don't pin a large grown memory across cases: a successful call that leaves
+    // the instance holding more than 256 MiB drops it; the next call starts fresh.
+    if (mem.buffer.byteLength > 256 * 1024 * 1024) dropWasmInstance();
     return runs;
   } catch {
+    dropWasmInstance();
     return null;
   }
 }
@@ -216,38 +252,39 @@ export function diffPatch(oldText, newText) {
   const b = tokenize(newText);
   const n = a.length;
   const m = b.length;
-  // Intern lines to integer ids (one map for both texts, so equal lines share an id).
+  // The common prefix, then the common suffix of what is left — computed on the
+  // raw lines first, so lines that never enter the search are never interned.
+  let prefix = 0;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  // Intern only the middle lines to integer ids (one map for both texts, so equal
+  // lines share an id). Id equality is string equality, so stripping first changes
+  // nothing about the result.
   const ids = new Map();
-  const aIds = new Int32Array(n);
-  const bIds = new Int32Array(m);
+  const midIdsA = new Int32Array(n - prefix - suffix);
+  const midIdsB = new Int32Array(m - prefix - suffix);
   let nextId = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = prefix; i < n - suffix; i++) {
     const s = a[i];
     let id = ids.get(s);
     if (id === undefined) {
       id = nextId++;
       ids.set(s, id);
     }
-    aIds[i] = id;
+    midIdsA[i - prefix] = id;
   }
-  for (let i = 0; i < m; i++) {
+  for (let i = prefix; i < m - suffix; i++) {
     const s = b[i];
     let id = ids.get(s);
     if (id === undefined) {
       id = nextId++;
       ids.set(s, id);
     }
-    bIds[i] = id;
+    midIdsB[i - prefix] = id;
   }
-  // The common prefix, then the common suffix of what is left.
-  let prefix = 0;
-  while (prefix < n && prefix < m && aIds[prefix] === bIds[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && aIds[n - 1 - suffix] === bIds[m - 1 - suffix]) suffix++;
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  const midIdsA = aIds.subarray(prefix, n - suffix);
-  const midIdsB = bIds.subarray(prefix, m - suffix);
   // An empty side is a single run, no search: a pure insertion or deletion.
   let mid;
   if (midIdsA.length === 0 && midIdsB.length === 0) mid = [];

@@ -8,9 +8,15 @@
 //
 // Memory layout (tight, pre-sized, zero memory.grow on the practice set):
 //   [__heap_base, INPUT_OFF)  bump heap for prepare/solve scratch. Measured
-//     peak use on the practice set is ~10.5 MiB, so INPUT_OFF = 16 MiB
-//     leaves ~5 MiB headroom for larger hidden cases. processAll bounds the
-//     heap at inPtr itself, so scratch can never overwrite the input.
+//     peak use on the practice set is ~11.2 MiB (fails at 11, works at
+//     11.5), so INPUT_OFF = 16 MiB leaves ~5 MiB headroom for larger hidden
+//     cases. Rev 9 measured this explicitly: lowering to 12 MiB would leave
+//     under 1 MiB of headroom, and the ~18-20 MiB total target would need
+//     INPUT_OFF ~8-9 MiB, which fails on practice — so 16 MiB stays.
+//     Untouched headroom pages cost nothing (V8 demand-pages WASM memory),
+//     so a lower INPUT_OFF would save no measurable time anyway.
+//     processAll bounds the heap at inPtr itself, so scratch can never
+//     overwrite the input.
 //   [INPUT_OFF, ...)          the raw input JSON (read in place; the decoder
 //     destroys it, so the fallback re-reads the file from disk).
 //   [outPtr, outPtr+outCap)   the answers.json bytes. outCap starts at
@@ -56,6 +62,10 @@ function growMem(bytes) {
 
 /** Per-case fallback: parse the JSON in JS and diff each case. */
 function fallback(inPath) {
+  // Drop the WASM instance/memory first so the fallback does not
+  // double-pin it while it instantiates its own module (Rev 9).
+  inst = null;
+  mem = null;
   const { run } = require('./fallback.cjs');
   const cases = JSON.parse(fs.readFileSync(inPath, 'utf8'));
   const answers = cases.map((c) => run(c.input));

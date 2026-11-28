@@ -66,10 +66,12 @@ function wasmRuns(a, b, inst = fusedInstance()) {
     const m = b.length;
     const outPairs = 2 * (n + m) + 16;
     // The Zig module's static data and bump heap live at the low end, so
-    // the id arrays go at a 16 MiB base; setLimit bounds the bump allocator
-    // there so the engine scratch can never overwrite them. (The engine
-    // ignores the scratch pointer and allocates from the bump heap.)
-    const BASE = 16 * 1024 * 1024;
+    // the id arrays go at a 64 MiB base (Rev 9: raised from 16 MiB so a
+    // case that overflowed the main path's 16 MiB INPUT_OFF does not fail
+    // again here); setLimit bounds the bump allocator there so the engine
+    // scratch can never overwrite them. (The engine ignores the scratch
+    // pointer and allocates from the bump heap.)
+    const BASE = 64 * 1024 * 1024;
     const aPtr = BASE;
     const bPtr = aPtr + 4 * n;
     const outPtr = bPtr + 4 * m;
@@ -115,7 +117,7 @@ function fusedPatch(oldText, newText, inst = fusedInstance()) {
     // Layout in the fused memory (high fixed base: the module's own bump
     // allocator and static data live at the low end). Spacing is sized from
     // the actual inputs so a large case can never overlap a neighbour.
-    const BASE = 16 * 1024 * 1024;
+    const BASE = 64 * 1024 * 1024;
     const align = (x) => (x + 63) & ~63;
     const oldPtr = BASE;
     const newPtr = oldPtr + align(a.length + 64);

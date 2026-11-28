@@ -138,10 +138,22 @@ fn bytesEql(a: []const u8, b: []const u8) bool {
 // except possibly for the last line of a text. hash is the FNV-1a lineHash
 // (computed by splitLines, or streamed by the JSON decoder in LineAcc),
 // so prepare() never re-hashes a line it already has.
+//
+// Raw-JSON fast path (Rev 9): when raw is true, ptr/len are the RAW JSON
+// slice (escapes not decoded) and nl says whether the line ends with a
+// trailing '\n' escape. Raw slices are only comparable with raw slices:
+// the decode map is injective on standard escapes only (\/ and \u would
+// break it — '/' and 0x0A are also reachable as literals), so processAll
+// uses the raw path for a case only when BOTH old and new are canonical,
+// and re-decodes the raw side when exactly one is. For decoded lines
+// (raw=false) the bytes end with a literal 0x0A when the line ends with
+// a newline, so nl is redundant there and stays false.
 const Line = struct {
     ptr: [*]const u8,
     len: u32,
     hash: u64 = 0,
+    raw: bool = false,
+    nl: bool = false,
 };
 
 fn lineEql(a: Line, b: Line) bool {
@@ -236,6 +248,10 @@ const LineAcc = struct {
     feed: HashFeed = .{},
     lineStart: [*]const u8 = undefined,
     capHint: usize = 32768,
+    // Rev 9: true when the string was decoded by the zero-copy raw fast
+    // path (records are raw JSON slices). processAll uses it to enforce
+    // the all-or-nothing-per-case rule for raw vs decoded lines.
+    raw: bool = false,
 
     fn startString(self: *LineAcc, start: [*]const u8) !void {
         self.feed.reset();
@@ -655,8 +671,24 @@ const Writer = struct {
 // written(op, line): op + line when the line ends in '\n', else
 // op + line + '\n%\n'. Generic over the writer so the same emitter
 // serves the raw patch (Writer) and the JSON-escaped patch (JsonWriter).
+// A raw line (Rev 9 fast path) is already JSON-escaped form: its bytes
+// are copied verbatim (JsonWriter.putRaw) instead of re-escaped, and its
+// trailing newline is the recorded nl flag — the raw slice can end in
+// '\\' + 'n' WITHOUT being a newline (an escaped backslash + literal
+// 'n'), so the last-two-bytes test would be wrong for raw lines.
 fn writeLineGeneric(comptime W: type, w: *W, op: u8, l: Line) bool {
     if (!w.putByte(op)) return false;
+    if (l.raw) {
+        if (comptime W == JsonWriter) {
+            if (!w.putRaw(l.ptr[0..l.len])) return false;
+        } else {
+            if (!w.put(l.ptr[0..l.len])) return false;
+        }
+        if (!l.nl) {
+            if (!w.put("\n%\n")) return false;
+        }
+        return true;
+    }
     if (!w.put(l.ptr[0..l.len])) return false;
     if (l.len == 0 or l.ptr[l.len - 1] != '\n') {
         if (!w.put("\n%\n")) return false;
@@ -1719,6 +1751,29 @@ fn findSpecial(p: [*]u8, end: [*]u8) [*]u8 {
     return end;
 }
 
+// Position of the next '"', '\', or raw control byte (< 0x20) at or after
+// p (or end when there is none). Same SIMD idiom as findSpecial, used by
+// the zero-copy raw fast path: a raw control byte inside a string is
+// invalid JSON, and the fast path must bail to the slow decoder instead
+// of copying it verbatim into the output (the slow path re-escapes it).
+fn findSpecialCtrl(p: [*]u8, end: [*]u8) [*]u8 {
+    const q: @Vector(16, u8) = @splat('"');
+    const bs: @Vector(16, u8) = @splat('\\');
+    const lo: @Vector(16, u8) = @splat(0x20);
+    var i = p;
+    while (@intFromPtr(i) + 16 <= @intFromPtr(end)) {
+        const chunk = loadVec16(i);
+        const m: u16 = @bitCast((chunk == q) | (chunk == bs) | (chunk < lo));
+        if (m != 0) return i + @ctz(m);
+        i += 16;
+    }
+    while (@intFromPtr(i) < @intFromPtr(end)) {
+        if (i[0] == '"' or i[0] == '\\' or i[0] < 0x20) return i;
+        i += 1;
+    }
+    return end;
+}
+
 const Parser = struct {
     cur: [*]u8,
     end: [*]u8,
@@ -1820,8 +1875,108 @@ const Parser = struct {
     // '\n' escape is decoded (plus a final partial line at the closing
     // quote) — so the JSON decode, the line split, and the line hash
     // happen in ONE pass instead of three (decodeString, countLines,
-    // splitLines).
+    // splitLines). Rev 9: tries the zero-copy raw fast path first
+    // (decodeStringRaw) and falls back to the in-place decoder
+    // (decodeStringSlow) on a non-canonical escape.
     fn decodeString(self: *Parser, acc: ?*LineAcc) ?Span {
+        // Whitespace may follow ':' (pretty-printed JSON); expect() only
+        // skips it before the ':', so skip it here before the opening '"'.
+        self.skipWs();
+        if (@intFromPtr(self.cur) >= @intFromPtr(self.end) or self.cur[0] != '"') return null;
+        if (acc) |a| {
+            // The raw path bails WITHOUT advancing self.cur, so the slow
+            // decoder below can run from the opening quote.
+            a.raw = false;
+            if (self.decodeStringRaw(a, self.cur + 1)) |span| {
+                a.raw = true;
+                return span;
+            }
+        }
+        return self.decodeStringSlow(acc);
+    }
+
+    // Zero-copy raw-JSON fast path (Rev 9). Records raw line slices (ptr,
+    // len) with no decoding and no copyForwards, hashing each raw slice
+    // in place, when the string contains only standard escapes
+    // (\n \r \t \" \\ \b \f). The decode map is injective on those: a
+    // decoded 0x0A can only come from '\n', '"' only from '\"', '\\'
+    // only from '\\', and so on — so raw equality mirrors decoded
+    // equality exactly. Returns null (having truncated acc.recs to its
+    // entry length and left self.cur untouched) when a \/ or \u escape,
+    // a raw control byte, or any invalid escape is seen, so the caller
+    // falls back to decodeStringSlow. On success leaves self.cur just
+    // past the closing '"' and returns the raw span.
+    fn decodeStringRaw(self: *Parser, acc: *LineAcc, contentStart: [*]u8) ?Span {
+        const savedLen = acc.recs.items.len;
+        acc.startString(contentStart) catch {
+            acc.recs.items.len = savedLen;
+            return null;
+        };
+        var lineStart = contentStart;
+        var src = contentStart;
+        while (true) {
+            const sp = findSpecialCtrl(src, self.end);
+            src = sp;
+            if (@intFromPtr(src) >= @intFromPtr(self.end)) {
+                acc.recs.items.len = savedLen;
+                return null;
+            }
+            if (src[0] == '"') {
+                // Final partial line (no trailing newline), if any.
+                if (@intFromPtr(src) > @intFromPtr(lineStart)) {
+                    const len: u32 = @intCast(@intFromPtr(src) - @intFromPtr(lineStart));
+                    const l = Line{ .ptr = lineStart, .len = len, .raw = true, .nl = false };
+                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len, .hash = lineHash(l), .raw = true, .nl = false }) catch {
+                        acc.recs.items.len = savedLen;
+                        return null;
+                    };
+                }
+                self.cur = src + 1;
+                return .{ .ptr = contentStart, .len = @intCast(@intFromPtr(src) - @intFromPtr(contentStart)) };
+            }
+            if (src[0] < 0x20) {
+                // Raw control byte inside the string: invalid JSON; let
+                // the slow path handle it (it re-escapes on output).
+                acc.recs.items.len = savedLen;
+                return null;
+            }
+            // Escape: src[0] == '\\'; src+1 must be in bounds.
+            if (@intFromPtr(src) + 1 >= @intFromPtr(self.end)) {
+                acc.recs.items.len = savedLen;
+                return null;
+            }
+            const e = src[1];
+            switch (e) {
+                'n' => {
+                    // The line ends just past the 'n'; the raw slice
+                    // keeps the 2-byte escape.
+                    const lineEnd = src + 2;
+                    const len: u32 = @intCast(@intFromPtr(lineEnd) - @intFromPtr(lineStart));
+                    const l = Line{ .ptr = lineStart, .len = len, .raw = true, .nl = true };
+                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len, .hash = lineHash(l), .raw = true, .nl = true }) catch {
+                        acc.recs.items.len = savedLen;
+                        return null;
+                    };
+                    lineStart = lineEnd;
+                    src = lineEnd;
+                },
+                '"', '\\', 'b', 'f', 'r', 't' => {
+                    // Standard escape inside the current line.
+                    src += 2;
+                },
+                else => {
+                    // Non-canonical (\/ or \u) or invalid escape: bail
+                    // so the caller falls back to the in-place decoder.
+                    acc.recs.items.len = savedLen;
+                    return null;
+                },
+            }
+        }
+    }
+
+    // The in-place decoder (the original decodeString body). self.cur
+    // must be at (modulo whitespace) the opening '"' on entry.
+    fn decodeStringSlow(self: *Parser, acc: ?*LineAcc) ?Span {
         // Whitespace may follow ':' (pretty-printed JSON); expect() only
         // skips it before the ':', so skip it here before the opening '"'.
         self.skipWs();
@@ -1963,9 +2118,15 @@ fn emitJsonByte(w: *Writer, bytes: []const u8, i: usize) ?usize {
 const JsonWriter = struct {
     w: *Writer,
 
+    // Verbatim copy for raw-JSON fast-path lines (Rev 9): the bytes are
+    // already JSON-escaped form, so no escaping is applied.
+    fn putRaw(self: *JsonWriter, bytes: []const u8) bool {
+        return self.w.put(bytes);
+    }
+
     fn put(self: *JsonWriter, bytes: []const u8) bool {
         var i: usize = 0;
-        while (i + 16 <= bytes.len) : (i += 16) {
+        while (i + 16 <= bytes.len) {
             const chunk = loadVec16(bytes.ptr + i);
             const q: @Vector(16, u8) = @splat('"');
             const bs: @Vector(16, u8) = @splat('\\');
@@ -1974,8 +2135,18 @@ const JsonWriter = struct {
             const m: u16 = @bitCast((chunk == q) | (chunk == bs) | (chunk < lo) | (chunk == ed));
             if (m == 0) {
                 if (!self.w.put(bytes[i..][0..16])) return false;
+                i += 16;
             } else {
-                break;
+                // SIMD resume (Rev 9): escape just this chunk scalar-ly
+                // and keep scanning the next chunk with SIMD, instead of
+                // running the scalar escaper for the rest of the line.
+                // emitJsonByte reads from the full slice, so a 3-byte
+                // surrogate starting at the chunk tail may consume bytes
+                // past i+16; the loop index follows the consumed count.
+                const chunkEnd = i + 16;
+                while (i < chunkEnd) {
+                    i = emitJsonByte(self.w, bytes, i) orelse return false;
+                }
             }
         }
         while (i < bytes.len) {
@@ -2105,8 +2276,30 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
                 if (!p.skipValue()) return -3;
             }
         }
-        const oldS = oldSpan orelse return -3;
-        const newS = newSpan orelse return -3;
+        var oldS = oldSpan orelse return -3;
+        var newS = newSpan orelse return -3;
+        // The raw fast path is all-or-nothing per case: raw line slices
+        // are only comparable with raw line slices (and decoded with
+        // decoded). If exactly one of old/new decoded raw, re-decode the
+        // raw one with the in-place decoder so both sides match. The
+        // re-decode is a standalone re-parse of that one string (parser
+        // position saved and restored), and the accumulator's records are
+        // cleared first so the slow decode appends fresh ones.
+        if (accA.raw != accB.raw) {
+            const savedCur = p.cur;
+            if (accA.raw) {
+                accA.recs.clearRetainingCapacity();
+                accA.raw = false;
+                p.cur = @constCast(oldS.ptr - 1);
+                oldS = p.decodeStringSlow(&accA) orelse return -3;
+            } else {
+                accB.recs.clearRetainingCapacity();
+                accB.raw = false;
+                p.cur = @constCast(newS.ptr - 1);
+                newS = p.decodeStringSlow(&accB) orelse return -3;
+            }
+            p.cur = savedCur;
+        }
         if (caseIndex > 0) {
             if (!w.putByte(',')) return -1;
         }

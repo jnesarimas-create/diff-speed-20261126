@@ -11,11 +11,17 @@
 //
 // Speed comes from removing the reference's per-cell object allocations: lines are
 // interned to integer ids once (Map<string, number>), and the Myers search itself
-// runs in a tiny embedded WebAssembly module (myers.wat, 960 bytes, compiled from
+// runs in a tiny embedded WebAssembly module (myers.wat, 1218 bytes, compiled from
 // the same recurrence) on Int32Array rows, keeping the full V trace for a single
-// backtracking pass. A pure-JavaScript implementation of the identical recurrence
-// (editRuns) is kept as a fallback if WebAssembly is unavailable or the WASM call
-// reports an error; the patch is built with plain array push + join.
+// backtracking pass. The WASM carries the previous row's value forward instead of
+// re-loading it, merges runs during backtracking (so the out region holds at most
+// 2*(n+m)+1 runs, sized from the inputs and bounds-checked — the WASM returns -4
+// rather than overflowing into the trace), and grows its memory in 16 MiB chunks
+// instead of reserving 64 MiB up front. A pure-JavaScript implementation of the
+// identical recurrence (editRuns) is kept as a fallback if WebAssembly is
+// unavailable or the WASM call reports an error; the patch is built with plain
+// array push + join. Identical texts and empty sides are answered without any
+// search at all (one newline-counting loop, or a single INSERT/DELETE run).
 
 export const FORMAT = 'makefun-diff/1';
 export const CONTEXT = 3;
@@ -25,7 +31,7 @@ const DELETE = 1;
 const INSERT = 2;
 
 /** The Myers WASM module (base64), compiled from myers.wat with wabt. */
-const WASM_B64 = 'AGFzbQEAAAABCwFgBn9/f39/fwF/AwIBAAUGAQEQgIABBxICBm1lbW9yeQIABXNvbHZlAAAKiAcBhQcBGH9BACEGAkADQCAGIAJODQEgBiADTg0BIAAgBkECdGooAgAgASAGQQJ0aigCAEcNASAGQQFqIQYMAAsLIAUgBjYCACAGIAJOIAYgA05xBEAgBkEASgRAIARBADYCACAEQQRqIAY2AgBBAQ8LQQAPC0F/IRNBfyEUQQAhEUEBIQcCQANAIAcgAiADakoNASARIRIgESAHaiERIAUgESAHQQFqakECdGohGyAbQf//A2pBgIAEbiEcIBw/AEsEQCAcPwBrQAAhHSAdQX9GBEBBfg8LC0EAIQgCQANAIAggB0oNASAIQQF0IAdrIQlBfyEKIAhBAU4EQCAFIBIgCEEBa2pBAnRqKAIAIQoLQX8hCyAIIAdBAWtMBEAgBSASIAhqQQJ0aigCACELCyAKQX9HIAogAkhxIQwgC0F/RyALIAlrQQFrIANIcSENIAwgDXIEQCAKQX4gDBshDiALQQFrQX4gDRshDyAKQQFqIAsgDiAPThshEAJAA0AgECACTg0BIBAgCWsgA04NASAAIBBBAnRqKAIAIAEgECAJa0ECdGooAgBHDQEgEEEBaiEQDAALCyAFIBEgCGpBAnRqIBA2AgAgECACTiAQIAlrIANOcQRAIAchEyAIIRQgESEVDAULBSAFIBEgCGpBAnRqQX82AgALIAhBAWohCAwACwsgB0EBaiEHDAALCyATQX9GBEBBfQ8LQQAhGiATIQcgFCEIIBUhESAFIBEgCGpBAnRqKAIAIRYCQANAIAdBAEwNASARIAdrIRJBfyEKIAhBAU4EQCAFIBIgCEEBa2pBAnRqKAIAIQoLQX8hCyAIIAdBAWtMBEAgBSASIAhqQQJ0aigCACELCyAIQQF0IAdrIQkgCkF/RyAKIAJIcSEMIAtBf0cgCyAJa0EBayADSHEhDSAKQX4gDBshDiALQQFrQX4gDRshDyAOIA9OIRcgCkEBaiALIBcbIRggFiAYayEZIBlBAEoEQCAEIBpBA3RqQQA2AgAgBCAaQQN0QQRqaiAZNgIAIBpBAWohGgsgBCAaQQN0akEBQQIgFxs2AgAgBCAaQQN0QQRqakEBNgIAIBpBAWohGiAXBEAgCEEBayEIIAohFgUgCyEWCyASIREgB0EBayEHDAALCyAWQQBKBEAgBCAaQQN0akEANgIAIAQgGkEDdEEEamogFjYCACAaQQFqIRoLIBoL';
+const WASM_B64 = 'AGFzbQEAAAABDAFgB39/f39/f38BfwMCAQAFBgEBEICAAQcSAgZtZW1vcnkCAAVzb2x2ZQAACokJAYYJAR1/QQAhBwJAA0AgByACTg0BIAcgA04NASAAIAdBAnRqKAIAIAEgB0ECdGooAgBHDQEgB0EBaiEHDAALCyAFIAc2AgAgByACTiAHIANOcQRAIAdBAEoEQCAGQQBGBEBBfA8LIARBADYCACAEQQRqIAc2AgBBAQ8LQQAPC0F/IRRBfyEVQQAhEkEBIQgCQANAIAggAiADakoNASASIRMgEiAIaiESIAUgEiAIQQFqakECdGohHCAcQf//A2pBgIAEbiEdIB0/AEsEQCAdPwBrISMgI0GAAkgEQEGAAiEjC0GAgAE/AGshHiAjIB5KBEAgHiEjCyAjQQBMBEBBfg8LICNAACEeIB5Bf0YEQEF+DwsLIAUgE0ECdGohHyAFIBJBAnRqISAgHygCACEMQX8hIUEAIQkCQANAIAkgCEoNASAJQQF0IAhrIQogISELIAkgCEYEQEF/IQwLIAtBf0cgCyACSHEhDSAMQX9HIAwgCmtBAWsgA0hxIQ4gDSAOcgRAIAtBfiANGyEPIAxBAWtBfiAOGyEQIAtBAWogDCAPIBBOGyERAkADQCARIAJODQEgESAKayADTg0BIAAgEUECdGooAgAgASARIAprQQJ0aigCAEcNASARQQFqIREMAAsLICAgETYCACARIAJOIBEgCmsgA05xBEAgCCEUIAkhFSASIRYMBQsFICBBfzYCAAsgIEEEaiEgIAwhISAJIAhBAWtIBEAgH0EEaiEfIB8oAgAhDAsgCUEBaiEJDAALCyAIQQFqIQgMAAsLIBRBf0YEQEF9DwtBACEbQX8hIiAUIQggFSEJIBYhEiAFIBIgCWpBAnRqKAIAIRcCQANAIAhBAEwNASASIAhrIRNBfyELIAlBAU4EQCAFIBMgCUEBa2pBAnRqKAIAIQsLQX8hDCAJIAhBAWtMBEAgBSATIAlqQQJ0aigCACEMCyAJQQF0IAhrIQogC0F/RyALIAJIcSENIAxBf0cgDCAKa0EBayADSHEhDiALQX4gDRshDyAMQQFrQX4gDhshECAPIBBOIRggC0EBaiAMIBgbIRkgFyAZayEaIBpBAEoEQCAiQQBGBEAgBCAbQQFrQQN0QQRqaiAEIBtBAWtBA3RBBGpqKAIAIBpqNgIABSAbIAZOBEBBfA8LIAQgG0EDdGpBADYCACAEIBtBA3RBBGpqIBo2AgAgG0EBaiEbQQAhIgsLICJBAUECIBgbRgRAIAQgG0EBa0EDdEEEamogBCAbQQFrQQN0QQRqaigCAEEBajYCAAUgGyAGTgRAQXwPCyAEIBtBA3RqQQFBAiAYGzYCACAEIBtBA3RBBGpqQQE2AgAgG0EBaiEbQQFBAiAYGyEiCyAYBEAgCUEBayEJIAshFwUgDCEXCyATIRIgCEEBayEIDAALCyAXQQBKBEAgIkEARgRAIAQgG0EBa0EDdEEEamogBCAbQQFrQQN0QQRqaigCACAXajYCAAUgGyAGTgRAQXwPCyAEIBtBA3RqQQA2AgAgBCAbQQN0QQRqaiAXNgIAIBtBAWohGwsLIBsL';
 
 /** Lazily compiled WASM instance, or null when unavailable. */
 let wasm = null;
@@ -52,29 +58,31 @@ function wasmRuns(a, b) {
     const mem = inst.memory;
     const n = a.length;
     const m = b.length;
-    const OUT_SIZE = 1024 * 1024;
+    // The out region holds one (kind, count) pair per merged run; the run count is at
+    // most 2 * (n + m) + 1, so size it from the inputs and pass the capacity in pairs.
+    // The WASM bounds-checks the backtrack against it and returns -4 when it would
+    // overflow, so a too-small region can never corrupt the trace.
+    const outPairs = 2 * (n + m) + 16;
     const aPtr = 0;
     const bPtr = 4 * n;
     const outPtr = 4 * n + 4 * m;
-    const tracePtr = outPtr + OUT_SIZE;
-    const TRACE_RESERVE = 64 * 1024 * 1024;
-    const needPages = Math.ceil((tracePtr + TRACE_RESERVE) / 65536);
+    const tracePtr = outPtr + outPairs * 8;
+    // Reserve only 1 MiB past the trace start up front; the WASM grows its memory in
+    // 16 MiB chunks as the trace needs it, instead of grabbing 64 MiB on the first call.
+    const INITIAL_RESERVE = 1024 * 1024;
+    const needPages = Math.ceil((tracePtr + INITIAL_RESERVE) / 65536);
     const curPages = mem.buffer.byteLength / 65536;
     if (needPages > curPages && mem.grow(needPages - curPages) === -1) return null;
     const view = new Int32Array(mem.buffer);
     view.set(a, aPtr / 4);
     view.set(b, bPtr / 4);
-    const rc = inst.solve(aPtr, bPtr, n, m, outPtr, tracePtr);
+    const rc = inst.solve(aPtr, bPtr, n, m, outPtr, tracePtr, outPairs);
     if (rc < 0) return null;
-    // Runs come back reversed; reverse and merge adjacent runs of the same kind.
+    // Runs come back reversed and already merged; reverse them into order.
     const raw = new Int32Array(mem.buffer, outPtr, rc * 2);
     const runs = [];
     for (let i = rc - 1; i >= 0; i--) {
-      const kind = raw[i * 2];
-      const count = raw[i * 2 + 1];
-      const last = runs[runs.length - 1];
-      if (last !== undefined && last.kind === kind) last.count += count;
-      else runs.push({ kind, count });
+      runs.push({ kind: raw[i * 2], count: raw[i * 2 + 1] });
     }
     return runs;
   } catch {
@@ -100,6 +108,10 @@ function tokenize(text) {
 function editRuns(a, b) {
   const n = a.length;
   const m = b.length;
+  // Empty side: a single run, no search (also keeps the O(D^2) trace from ever
+  // being built for a pure insertion or deletion).
+  if (n === 0) return m > 0 ? [{ kind: INSERT, count: m }] : [];
+  if (m === 0) return [{ kind: DELETE, count: n }];
   // Row 0: the initial snake from (oldPos -1, k 0).
   let x = 0;
   while (x < n && x < m && a[x] === b[x]) x++;
@@ -182,8 +194,24 @@ function written(op, line) {
   return line.charCodeAt(line.length - 1) === 10 ? op + line : op + line + '\n%\n';
 }
 
+/** Count lines the way tokenize() does: one per "\n", plus one more when a non-empty
+    text does not end in one. */
+function countLines(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  if (text.length > 0 && text.charCodeAt(text.length - 1) !== 10) n++;
+  return n;
+}
+
 /** make.fun's own patch of input.old into input.new. */
 export function diffPatch(oldText, newText) {
+  // Identical texts: the whole text is one keep run and there are no hunks, so the
+  // patch is just the header. Count the lines in one pass instead of tokenizing
+  // and interning tens of thousands of lines.
+  if (oldText === newText) {
+    const n = countLines(oldText);
+    return `${FORMAT} old=${n} new=${n} hunks=0 deleted=0 inserted=0\n`;
+  }
   const a = tokenize(oldText);
   const b = tokenize(newText);
   const n = a.length;
@@ -220,7 +248,12 @@ export function diffPatch(oldText, newText) {
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
   const midIdsA = aIds.subarray(prefix, n - suffix);
   const midIdsB = bIds.subarray(prefix, m - suffix);
-  const mid = wasmRuns(midIdsA, midIdsB) ?? editRuns(midIdsA, midIdsB);
+  // An empty side is a single run, no search: a pure insertion or deletion.
+  let mid;
+  if (midIdsA.length === 0 && midIdsB.length === 0) mid = [];
+  else if (midIdsA.length === 0) mid = [{ kind: INSERT, count: midIdsB.length }];
+  else if (midIdsB.length === 0) mid = [{ kind: DELETE, count: midIdsA.length }];
+  else mid = wasmRuns(midIdsA, midIdsB) ?? editRuns(midIdsA, midIdsB);
   for (const r of mid) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 

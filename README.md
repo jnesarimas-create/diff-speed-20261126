@@ -22,12 +22,14 @@ The reference spends its time allocating one path object per Myers cell
   the raw lines first, so lines that never enter the search are never
   interned.
 - The search runs in a single fused WebAssembly module (driver.zig,
-  compiled with Zig 0.15.1 to a 35,912-byte lean binary, 0 imports, DWARF
+  compiled with Zig 0.15.1 to a 23,101-byte lean binary, 0 imports, DWARF
   stripped) that does prepare -> solve -> buildPatch in one linear memory.
-  Revision 9 ships the lean build, which exports only memory, processAll,
+  Revision 10 ships the lean build compiled with -O ReleaseSmall (37%
+  smaller than the ReleaseFast build at 36,775 bytes, same warm and cold
+  timings), which exports only memory, processAll,
   solve, beginCase and setLimit (prepare/buildPatch are dropped — the
   export set is selected by the `--export` flags at build time; the full
-  module is 41,632 bytes and is kept in the workspace for the differential
+  module is 25,590 bytes and is kept in the workspace for the differential
   harnesses). Revision 6 ported the revision-4 banded hybrid Theorem-L engine into Zig,
   byte-for-byte: a lower bound from the unique-line LIS plus per-gap exact
   LCS (exact on practice: L_lb == L) bands each row to ~1,800 columns;
@@ -78,7 +80,7 @@ The reference spends its time allocating one path object per Myers cell
 - The patch is built with plain array push + join (a slice+replace builder
   was benchmarked and is slower).
 
-## Host (revision 9)
+## Host (revision 10)
 
 - `main.ts` is a 1-line host: `require('./run.cjs')`.
   `package.json` declares `{"type": "commonjs"}`, so the `.ts` file is
@@ -86,20 +88,25 @@ The reference spends its time allocating one path object per Myers cell
   the grader runs Node 22.23.4, where the same rule applies) and `require`
   is available. This drops the ESM graph load and the 50 KB Base64 decode
   of the old host.
-- The lean module ships as the raw binary `diff.wasm` (35,912 bytes, no
+- The lean module ships as the raw binary `diff.wasm` (23,101 bytes, no
   Base64). `run.cjs` reads it once at load and compiles it synchronously.
   `fallback.cjs` uses a 64 MiB base for its I/O buffers (raised from
-  16 MiB in revision 9) so a case that overflowed the main path's 16 MiB
+  16 MiB in revision 9) so a case that overflowed the main path's 12 MiB
   INPUT_OFF does not fail again in the fallback, and `run.cjs` drops its
   WASM instance/memory before calling the fallback so memory is not
-  double-pinned.
+  double-pinned. The `processAll` loop is wrapped in try/catch, so any
+  WASM trap falls back instead of crashing the process; `mkdirSync` runs
+  only if the output write throws ENOENT; the broken `fusedPatch()` was
+  deleted in revision 10 (it called the `prepare` export the lean module
+  no longer has) and `run()` goes straight to `diffPatch()`.
 - Tight pre-sized memory: the input is read straight into WASM memory with
-  `fs.readSync` at a 16 MiB offset (no JS Buffer copy of the 8.5 MB input)
+  `fs.readSync` at a 12 MiB offset (no JS Buffer copy of the 8.5 MB input)
   and the bump heap lives below it (measured peak scratch on the practice
-  set is ~11.2 MiB — fails at 11, works at 11.5 — so 16 MiB leaves ~5 MiB
-  headroom; revision 9 measured this explicitly and kept 16 MiB because
-  lowering to 12 MiB would leave under 1 MiB of headroom). Total memory is
-  ~27 MiB with zero `memory.grow` on the practice set, vs ~90.5 MiB for
+  set is ~7 MiB — works at 7, fails at 6.5 — so 12 MiB leaves ~5 MiB
+  headroom; revision 10 cut the peak from ~11.2 MiB by popping the
+  SlotTable off the bump heap after prepare, shrinking the cap hint,
+  and packing Line/Slot to 16 bytes each). Total memory is
+  ~22 MiB with zero `memory.grow` on the practice set, vs ~90.5 MiB for
   the revision-6 host. The output cap starts at `inLen/4` and doubles +
   retries on -1 (re-reading the input, which the in-place decode destroyed)
   instead of falling back to slow JS.
@@ -129,6 +136,9 @@ The reference spends its time allocating one path object per Myers cell
   fused pipeline against the JS reference on **2,011 checks, 0 failures**.
 - Fallback paths verified: outCap-doubling retry (starting from a 1 KiB
   cap) gives 4/4 MATCH; the per-case `run()` fallback gives 4/4 MATCH.
+  Forced -2 fallback (INPUT_OFF shrunk to 1 MiB so processAll returns -2
+  on every case) gives 4/4 MATCH with no `inst.prepare` error — the
+  revision-9 fusedPatch bug is gone.
 - Corrupted-WASM fallback: with the embedded WASM deliberately corrupted,
   the entry falls back to the JS recurrence and still matches the practice
   set 4/4 byte-identical.
@@ -136,29 +146,36 @@ The reference spends its time allocating one path object per Myers cell
   25,000 lines in ~15–60 ms (past the ~23,170-line point where the old code
   ran the full O(D²) search and could exhaust memory).
 - Speed on this machine (Node 24.22.1 — see the note below — 1 CPU, noisy
-  shared VM, re-measured 2026-11-28 after revision 9): fused WASM
-  pipeline **prep ~21.7 ms, solve ~17.0 ms, build ~2.5 ms, ~41 ms over
+  shared VM, re-measured 2026-11-28 after revision 10): fused WASM
+  pipeline **prep ~21.9 ms, solve ~16.7 ms, build ~2.4 ms, ~41 ms over
   the 4 practice cases**; `processAll` (the direct-JSON path, warm)
-  **~43 ms** (was ~51 ms before revision 9 — the zero-copy raw-JSON fast
-  path saves ~8–9 ms; A/B tested with the fast path disabled). Whole-process
-  net CPU is ~171 ms (revision 8 measurement; control `node -e ""` ~105 ms
-  on this VM). The breakdown of a cold run is roughly: Node startup ~83 ms, WASM
-  load+instantiate ~1 ms, input read + memory grow ~7 ms, processAll
-  ~70 ms (cache-cold on the 8.5 MB input), output write ~5 ms. The
-  revision-6 host was ~117 ms whole-process under lighter load; the
-  difference here is mostly VM noise and the control's own startup cost.
+  **~43–44 ms**. Whole-process net CPU is **~147 ms** (control total
+  CPU best 58.4 ms / median 62.0 ms; entry total CPU best 205.5 ms /
+  median 209.4 ms, 5 runs). The breakdown of a cold run is roughly: Node
+  startup ~83 ms, WASM load+instantiate ~1 ms, input read + memory grow
+  ~7 ms, processAll ~70 ms (cache-cold on the 8.5 MB input), output
+  write ~5 ms. The revision-6 host was ~117 ms whole-process under
+  lighter load; the difference here is mostly VM noise and the control's
+  own startup cost.
 
 ## Honest limits
 
 - **Still above the top-10 leaderboard floor.** The top entries report
   0.00 ms (sub-10 ms tick) while this entry takes ~43 ms of WASM time
   over the 4 practice cases. Revision 9's zero-copy path saved ~8–9 ms of
-  decode, but the remaining cost is prepare (~21 ms,
-  ~13 ms of it the intern's latency-bound hash probes into a 1 MiB table)
-  plus solve (~17 ms, ~12 ms of it the row loop). The ≤5–7 ms WASM-total
-  target for revision 9 was NOT reached. The next levers are an algorithmic
-  intern fix (sort-based intern or a cache-resident table) and deeper
-  row-loop work, not more host or fusion work.
+  decode; revision 10 profiled the remainder and fixed the real bugs
+  (broken `fusedPatch`, uncaught trap, disabled sync-predictor, 150,000
+  total DP-cell budget) and cut peak memory ~11.2 → ~7 MiB, but the
+  timings are unchanged: prepare (~21 ms — decode ~15 ms, ~6 ms of it
+  `lineHash`, plus B-insert ~3 ms and A-probe ~5.5 ms) and solve (~17 ms
+  — the row loop ~12–14 ms, ~12 ms of it Path 2's serial CIP chain) are
+  both latency-bound, not branch-bound: an S_nz non-zero-word summary
+  and Path-2 edge-mask hoisting were both tried, A/B-measured and
+  reverted (exactly neutral). gapLcs is negligible (3,125 DP cells over
+  281 calls). The ≤5–7 ms WASM-total target was NOT reached, and revision
+  10 is the last revision — the next levers would be an algorithmic intern
+  fix (sort-based intern or a cache-resident table) and a fundamentally
+  faster Path 2, not more host or fusion work.
 - **Very large edit distances are not linear-space.** The WASM fails
   cleanly (error → JS fallback) instead of corrupting when its 1 GiB
   memory cap is hit — the grow path now checks the 16,384-page cap before
@@ -179,12 +196,13 @@ The reference spends its time allocating one path object per Myers cell
 - `run.cjs` — the hot path: raw `diff.wasm` load, tight memory layout,
   `fs.readSync` input, `processAll`, outCap doubling + retry, lazy
   fallback on error.
-- `fallback.cjs` — per-case `run(input)` (fused prepare -> solve ->
-  buildPatch), the pure-JS `diffPatch`/`editRuns` fallback, and the
-  lone-surrogate guard. Lazily required only when processAll cannot run.
-- `diff.wasm` — the lean Zig module (35,912 bytes, 0 imports, stripped;
+- `fallback.cjs` — per-case `run(input)` (straight to the pure-JS
+  `diffPatch`/`editRuns` fallback; the fused path was removed in revision
+  10), and the lone-surrogate guard. Lazily required only when processAll
+  cannot run.
+- `diff.wasm` — the lean Zig module (23,101 bytes, 0 imports, stripped;
   exports memory, processAll, solve, beginCase, setLimit). The full
-  module (41,632 bytes, also exporting prepare/buildPatch) is kept in the
+  module (25,590 bytes, also exporting prepare/buildPatch) is kept in the
   workspace for the differential harnesses.
 - `driver.zig` — the Zig source of the fused WASM module (prepare, solve,
   buildPatch, processAll), compiled with Zig 0.15.1, for review. The

@@ -65,6 +65,7 @@ fn bumpAlloc(n: usize, alignment: usize) ?[*]u8 {
 export fn beginCase() void {
     g_bump = @intFromPtr(&__heap_base);
     g_prepValid = false;
+    g_raw = false;
 }
 
 // A std.mem.Allocator backed by the bump allocator (free is a no-op;
@@ -139,26 +140,40 @@ fn bytesEql(a: []const u8, b: []const u8) bool {
 // (computed by splitLines, or streamed by the JSON decoder in LineAcc),
 // so prepare() never re-hashes a line it already has.
 //
-// Raw-JSON fast path (Rev 9): when raw is true, ptr/len are the RAW JSON
-// slice (escapes not decoded) and nl says whether the line ends with a
-// trailing '\n' escape. Raw slices are only comparable with raw slices:
-// the decode map is injective on standard escapes only (\/ and \u would
-// break it — '/' and 0x0A are also reachable as literals), so processAll
-// uses the raw path for a case only when BOTH old and new are canonical,
-// and re-decodes the raw side when exactly one is. For decoded lines
-// (raw=false) the bytes end with a literal 0x0A when the line ends with
-// a newline, so nl is redundant there and stays false.
+// Raw-JSON fast path (Rev 9): when the case is raw (g_raw), ptr/len are
+// the RAW JSON slices (escapes not decoded) and bit 31 of len says whether
+// the line ends with a trailing '\n' escape. Raw slices are only
+// comparable with raw slices: the decode map is injective on standard
+// escapes only (\/ and \u would break it — '/' and 0x0A are also
+// reachable as literals), so processAll uses the raw path for a case only
+// when BOTH old and new are canonical, and re-decodes the raw side when
+// exactly one is. For decoded lines the bytes end with a literal 0x0A
+// when the line ends with a newline, so the nl bit is redundant there and
+// stays clear. Rev 10: 16 bytes (was 24) — nl is bit 31 of len, and the
+// per-line raw flag is now the per-case g_raw below.
 const Line = struct {
     ptr: [*]const u8,
-    len: u32,
+    len: u32, // byte length in low 31 bits; bit 31 = nl (raw lines only)
     hash: u64 = 0,
-    raw: bool = false,
-    nl: bool = false,
+
+    fn byteLen(self: Line) u32 {
+        return self.len & 0x7fff_ffff;
+    }
+    fn isNl(self: Line) bool {
+        return self.len & 0x8000_0000 != 0;
+    }
 };
 
+// Per-case raw flag (Rev 10): the JSON decoder records raw line slices
+// for a case only when BOTH old and new decode raw (processAll enforces
+// the all-or-nothing rule), so one flag per case replaces the per-line
+// raw bit. Set by processAll before buildPatchJson; false in the direct
+// prepare() path. beginCase() clears it.
+var g_raw: bool = false;
+
 fn lineEql(a: Line, b: Line) bool {
-    if (a.len != b.len) return false;
-    return bytesEql(a.ptr[0..a.len], b.ptr[0..b.len]);
+    if (a.byteLen() != b.byteLen()) return false;
+    return bytesEql(a.ptr[0..a.byteLen()], b.ptr[0..b.byteLen()]);
 }
 
 fn lineHash(l: Line) u64 {
@@ -168,7 +183,7 @@ fn lineHash(l: Line) u64 {
     // seeded at the start) so the same hash can be accumulated
     // incrementally while a line streams through the JSON decoder
     // (HashFeed below); the two computations are bit-identical.
-    const bytes = l.ptr[0..l.len];
+    const bytes = l.ptr[0..l.byteLen()];
     var h: u64 = 0xcbf29ce484222325;
     var i: usize = 0;
     while (i + 8 <= bytes.len) : (i += 8) {
@@ -183,7 +198,7 @@ fn lineHash(l: Line) u64 {
     }
     h ^= tail;
     h *%= 0x100000001b3;
-    h ^= @as(u64, l.len);
+    h ^= @as(u64, l.byteLen());
     h *%= 0x100000001b3;
     return h;
 }
@@ -283,24 +298,25 @@ const LineAcc = struct {
     }
 };
 
-// ---- Intern table: B-only, 32-byte slots, linear probing ----
+// ---- Intern table: B-only, 16-byte slots, linear probing ----
 // One slot per distinct B middle line. Empty is marked by a separate
 // gens[] byte array (1 = occupied this case, 0 = empty), memset to 0
 // per case: a 64 KiB gens memset instead of a 2 MiB slot memset, and a
 // slot is only ever read after its gens entry was set by an insert in
 // this case, so stale bump bytes are never mistaken for entries (and a
 // probe can never loop forever). For A misses the probe touches only
-// gens (L2-resident) and never the slot. firstB is a B middle index
-// where this id occurs (the first), used by the A-side sync predictor.
-// Only B is inserted; A is probed read-only, and an A line that misses
-// gets a fresh id (never stored): it has cntB == 0, so the engine drops
-// it exactly as it would a stored zero-match id.
+// gens (L2-resident) and never the slot. firstB (a B middle index where
+// this id occurs, the first) lives in the parallel firstBs array, used
+// by the A-side sync predictor. Only B is inserted; A is probed
+// read-only, and an A line that misses gets a fresh id (never stored):
+// it has cntB == 0, so the engine drops it exactly as it would a stored
+// zero-match id. Rev 10: 16-byte slots (firstB moved out) — no slot ever
+// straddles a 64-byte cache line, and the table is ~20% smaller.
 
 const Slot = struct {
     hash: u32, // tag (high 32 bits of the finalised hash)
     ptr: u32, // line bytes in the input buffer
     len: u32,
-    firstB: u32, // a B middle index where this id occurs
     id: i32,
 };
 
@@ -309,15 +325,23 @@ const SlotTable = struct {
     mask: u32,
     next: i32,
     gens: []u8,
+    firstBs: []u32, // parallel to slots: first B middle index per slot
 
     fn init(alloc: std.mem.Allocator, cap: u32) !SlotTable {
         const slots = try alloc.alloc(Slot, cap);
         const gens = try alloc.alloc(u8, cap);
+        const firstBs = try alloc.alloc(u32, cap);
         // Only the 1-byte-per-slot gens array is zeroed (64 KiB for a
         // 64k table): the slots themselves are never zeroed and never
         // read unless gens says occupied this case.
         @memset(gens, 0);
-        return .{ .slots = slots, .mask = cap - 1, .next = 0, .gens = gens };
+        return .{ .slots = slots, .mask = cap - 1, .next = 0, .gens = gens, .firstBs = firstBs };
+    }
+
+    // firstB for a slot returned by findSlotH (index via pointer arithmetic).
+    fn firstBOf(self: *SlotTable, s: *Slot) u32 {
+        const idx = (@intFromPtr(s) - @intFromPtr(self.slots.ptr)) / @sizeOf(Slot);
+        return self.firstBs[idx];
     }
 
     // Murmur-style finalizer: avalanches the weak low bits of FNV-1a.
@@ -332,9 +356,9 @@ const SlotTable = struct {
     // Caller guarantees s is occupied this case (the probe loop checks
     // gens before calling this). Tag + len first, then the full bytesEql.
     fn slotMatches(s: *const Slot, tag: u32, l: Line) bool {
-        if (s.hash != tag or s.len != l.len) return false;
+        if (s.hash != tag or s.len != l.byteLen()) return false;
         const p: [*]const u8 = @ptrFromInt(@as(usize, s.ptr));
-        return bytesEql(p[0..s.len], l.ptr[0..l.len]);
+        return bytesEql(p[0..s.len], l.ptr[0..l.byteLen()]);
     }
 
     fn slotId(s: *const Slot) i32 {
@@ -366,11 +390,11 @@ const SlotTable = struct {
                 const id = self.next;
                 self.next += 1;
                 self.gens[idx] = 1;
+                self.firstBs[idx] = firstB;
                 self.slots[idx] = .{
                     .hash = tag,
                     .ptr = @intCast(@intFromPtr(l.ptr)),
-                    .len = l.len,
-                    .firstB = firstB,
+                    .len = l.byteLen(),
                     .id = id,
                 };
                 return id;
@@ -411,6 +435,10 @@ var g_cntA: []i32 = &.{};
 var g_maxId: i32 = -1;
 var g_n2f: i32 = 0;
 var g_m2f: i32 = 0;
+
+// Total DP-cell budget for gapLcs across one solve() call (Rev 10).
+// Reset at the top of solve().
+var g_gapBudget: i32 = 150000;
 
 // Split a byte range into lines the way tokenize() does: one line per '\n'
 // (the '\n' stays with the line), plus one more when a non-empty text does
@@ -465,6 +493,7 @@ export fn prepare(
     idsPtr: [*]i32,
 ) i32 {
     const alloc = bumpAllocator();
+    g_raw = false;
     const a = splitLines(alloc, oldPtr, oldLen) catch return -2;
     const b = splitLines(alloc, newPtr, newLen) catch return -2;
     return prepareFromLines(a, b, hdrPtr, idsPtr, true);
@@ -499,10 +528,47 @@ fn prepareFromLines(
         lineEql(a[n - 1 - suffix], b[m - 1 - suffix])) : (suffix += 1) {}
     const n2 = n - prefix - suffix;
     const m2 = m - prefix - suffix;
+    // Rev 10: no middle lines on one side — no intern, no counts, no
+    // table. solve() handles n2 == 0 || m2 == 0 itself (DELETE/INSERT
+    // runs) and never reads the counts; buildPatch only needs the
+    // globals below, so set them exactly as the normal path does.
+    if (n2 == 0 or m2 == 0) {
+        hdrPtr[0] = @intCast(n);
+        hdrPtr[1] = @intCast(m);
+        hdrPtr[2] = @intCast(prefix);
+        hdrPtr[3] = @intCast(suffix);
+        hdrPtr[4] = @intCast(n2);
+        hdrPtr[5] = @intCast(m2);
+        g_a = a;
+        g_b = b;
+        g_n = n;
+        g_m = m;
+        g_prefix = prefix;
+        g_suffix = suffix;
+        g_ap = &.{};
+        g_bp = &.{};
+        g_origA = &.{};
+        g_origB = &.{};
+        g_cntB = &.{};
+        g_cntA = &.{};
+        g_maxId = -1;
+        g_n2f = 0;
+        g_m2f = 0;
+        g_prepAptr = @intFromPtr(idsPtr);
+        g_prepBptr = @intFromPtr(idsPtr) + @as(usize, n2) * 4;
+        g_prepN = @intCast(n2);
+        g_prepM = @intCast(m2);
+        g_prepValid = true;
+        return 0;
+    }
     // Counts + filtered arrays, fused into the intern loops below.
     // cntLen bound: every id is either a B id (< m2 distinct) or a fresh
     // A-miss id (< m2 + n2), so n2 + m2 + 2 covers all of them.
-    const cntLen: usize = @as(usize, n2) + @as(usize, m2) + 2;
+    // Rev 10: in the fused path (writeAIds=false) the counts are only
+    // ever indexed by B ids (< distinctB <= m2), so m2 + 2 covers them;
+    // the direct path keeps n2 + m2 + 2 (A-miss fresh ids are written to
+    // idsPtr there).
+    const cntLen: usize = if (writeAIds) @as(usize, n2) + @as(usize, m2) + 2 else @as(usize, m2) + 2;
     const cntB = alloc.alloc(i32, cntLen) catch return -2;
     const cntA = alloc.alloc(i32, cntLen) catch return -2;
     @memset(cntB, 0);
@@ -518,7 +584,16 @@ fn prepareFromLines(
     const want: u64 = @as(u64, m2) + @as(u64, m2) / 2 + 16;
     var cap: u64 = 16;
     while (cap < want) : (cap *= 2) {}
+    // Rev 10: the table is dead after this function returns (solve()
+    // never touches it), so remember where it starts and pop it off the
+    // bump heap at the end, letting solve's scratch reuse the ~1.3 MiB
+    // instead of stacking on top of it.
+    const tableStart = bumpBase();
     var table = SlotTable.init(alloc, @intCast(@min(cap, 1 << 30))) catch return -2;
+    // Rev 10: an adjacent-duplicate skip (reuse the previous id when
+    // b[i] equals b[i-1]) was tried here and REVERTED: the lineEql check
+    // costs more than the insertH probes it saves (a just-inserted line's
+    // slot is hot in cache, while lineEql chases the input buffer).
     var i: u32 = prefix;
     while (i < m - suffix) : (i += 1) {
         const bi = i - prefix;
@@ -545,8 +620,8 @@ fn prepareFromLines(
         var found: ?i32 = null;
         if (predJ < m2) {
             const bl = b[prefix + predJ];
-            if (bl.len == a[i].len and bl.hash == h and
-                bytesEql(bl.ptr[0..bl.len], a[i].ptr[0..a[i].len]))
+            if (bl.byteLen() == a[i].byteLen() and bl.hash == h and
+                bytesEql(bl.ptr[0..bl.byteLen()], a[i].ptr[0..a[i].byteLen()]))
             {
                 found = idsPtr[n2 + predJ];
                 predJ += 1;
@@ -554,8 +629,16 @@ fn prepareFromLines(
         }
         if (found == null) {
             if (table.findSlotH(a[i], h)) |slot| {
-                found = SlotTable.slotId(slot);
-                predJ = slot.firstB + 1;
+                const id = SlotTable.slotId(slot);
+                found = id;
+                // Rev 10: only re-sync predJ for UNIQUE lines. For a
+                // repeated line (cntB > 1) firstB points at its first
+                // occurrence — near line 0 for boilerplate — so the old
+                // unconditional reset broke lockstep on every blank line
+                // and the predictor was effectively disabled for the
+                // lines after it. Keeping predJ advancing in lockstep
+                // is the right guess for repeats.
+                if (cntB[@intCast(id)] == 1) predJ = table.firstBOf(slot) + 1;
             }
         }
         if (found) |id| {
@@ -620,6 +703,7 @@ fn prepareFromLines(
     g_prepN = @intCast(n2);
     g_prepM = @intCast(m2);
     g_prepValid = true;
+    g_bump = tableStart;
     return 0;
 }
 
@@ -678,19 +762,19 @@ const Writer = struct {
 // 'n'), so the last-two-bytes test would be wrong for raw lines.
 fn writeLineGeneric(comptime W: type, w: *W, op: u8, l: Line) bool {
     if (!w.putByte(op)) return false;
-    if (l.raw) {
+    if (g_raw) {
         if (comptime W == JsonWriter) {
-            if (!w.putRaw(l.ptr[0..l.len])) return false;
+            if (!w.putRaw(l.ptr[0..l.byteLen()])) return false;
         } else {
-            if (!w.put(l.ptr[0..l.len])) return false;
+            if (!w.put(l.ptr[0..l.byteLen()])) return false;
         }
-        if (!l.nl) {
+        if (!l.isNl()) {
             if (!w.put("\n%\n")) return false;
         }
         return true;
     }
-    if (!w.put(l.ptr[0..l.len])) return false;
-    if (l.len == 0 or l.ptr[l.len - 1] != '\n') {
+    if (!w.put(l.ptr[0..l.byteLen()])) return false;
+    if (l.byteLen() == 0 or l.ptr[l.byteLen() - 1] != '\n') {
         if (!w.put("\n%\n")) return false;
     }
     return true;
@@ -968,6 +1052,13 @@ fn gapLcs(ap: []const i32, bp: []const i32, ai: i32, bj: i32, ga: i32, gb: i32, 
         trim += 1;
     }
     if (g0 == 0 or g1 == 0) return trim;
+    // Total DP-cell budget (Rev 10): the per-gap 100,000 check in solve()
+    // does not stop many 316x316 gaps burning millions of cells. The trim
+    // above is exact and always kept; only the DP is skipped (returning
+    // trim), which can only lower L_lb and widen the band — never wrong.
+    const cells: i64 = @as(i64, g0) * @as(i64, g1);
+    if (cells > g_gapBudget) return trim;
+    g_gapBudget -= @intCast(cells);
     // DP over the trimmed gap ap[a0..a0+g0), bp[b0..b0+g1).
     const aa = a0 - 1;
     const bb = b0 - 1;
@@ -1022,6 +1113,12 @@ inline fn loadVec4i32(p: [*]const i32) @Vector(4, i32) {
 // changes by delta, curPop += delta if x < curW.
 const RankState = struct { rank: i32, curW: i32, curPop: i32 };
 
+// Rev 10: an S_nz 1-bit-per-word summary for the Path-1 next-word scan
+// was tried here and REVERTED: the scan runs 44k times / 149k words per
+// 4 cases, but the branchy maintenance on every S write (Path 1 and
+// Path 2) costs exactly what the scan saves — interleaved A/B showed
+// identical warm processAll (median 43.5 ms both ways).
+
 inline fn rankAt(wordPop: []const u8, blockPop: []const i32, w: i32, curW: i32, curPop: i32) RankState {
     if (w == curW) {
         return .{ .rank = curPop, .curW = curW, .curPop = curPop };
@@ -1071,6 +1168,7 @@ export fn solve(
     const alloc = bumpAllocator();
     const saved_bump = bumpBase();
     defer g_bump = saved_bump;
+    g_gapBudget = 150000;
     // Path 1 / Path 2 threshold (swept in rev 7 Step 2d; 128 kept).
     // Path 1 (cntB <= PATH1_MAX) does direct bitset ops; Path 2 (cntB >
     // PATH1_MAX) does banded CIP with a precomputed mask. Must stay in
@@ -1485,6 +1583,10 @@ export fn solve(
                 const sl = maskIdx[@intCast(id)];
                 const wLo: i32 = jLo >> 6;
                 const wHi: i32 = jHi >> 6;
+                // Rev 10: hoisting the edge masks out of the loop (selects
+                // instead of per-word branches) was tried here and REVERTED:
+                // the branches are perfectly predictable (taken once each),
+                // so interleaved A/B showed no solve improvement.
                 var carry: u64 = undefined;
                 var borrow: u64 = undefined;
                 if (wLo == 0) {
@@ -1925,8 +2027,8 @@ const Parser = struct {
                 // Final partial line (no trailing newline), if any.
                 if (@intFromPtr(src) > @intFromPtr(lineStart)) {
                     const len: u32 = @intCast(@intFromPtr(src) - @intFromPtr(lineStart));
-                    const l = Line{ .ptr = lineStart, .len = len, .raw = true, .nl = false };
-                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len, .hash = lineHash(l), .raw = true, .nl = false }) catch {
+                    const l = Line{ .ptr = lineStart, .len = len, .hash = 0 };
+                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len, .hash = lineHash(l) }) catch {
                         acc.recs.items.len = savedLen;
                         return null;
                     };
@@ -1952,8 +2054,8 @@ const Parser = struct {
                     // keeps the 2-byte escape.
                     const lineEnd = src + 2;
                     const len: u32 = @intCast(@intFromPtr(lineEnd) - @intFromPtr(lineStart));
-                    const l = Line{ .ptr = lineStart, .len = len, .raw = true, .nl = true };
-                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len, .hash = lineHash(l), .raw = true, .nl = true }) catch {
+                    const l = Line{ .ptr = lineStart, .len = len, .hash = 0 };
+                    acc.recs.append(acc.alloc, .{ .ptr = lineStart, .len = len | 0x8000_0000, .hash = lineHash(l) }) catch {
                         acc.recs.items.len = savedLen;
                         return null;
                     };
@@ -2227,9 +2329,11 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
         var oldSpan: ?Span = null;
         var newSpan: ?Span = null;
         // Line-record capacity hint: practice texts run ~25k lines each;
-        // inLen/64 + 1024 (capped at 64k records) covers them with room
-        // for larger hidden cases, and the array grows in place past it.
-        const capHint: usize = @min(65536, @as(usize, inLen) / 64 + 1024);
+        // inLen/256 + 1024 (capped at 40,960 records) covers them with
+        // room for larger hidden cases, and the array grows in place past
+        // it. Rev 10: the old inLen/64 + 1024 (capped at 64k) reserved
+        // ~1.5 MiB per side that practice never used.
+        const capHint: usize = @min(40960, @as(usize, inLen) / 256 + 1024);
         var accA = LineAcc{ .alloc = bumpAllocator(), .capHint = capHint };
         var accB = LineAcc{ .alloc = bumpAllocator(), .capHint = capHint };
         var firstKey = true;
@@ -2265,8 +2369,19 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
                     const ikey = p.decodeString(null) orelse return -3;
                     if (!p.expect(':')) return -3;
                     if (ikey.len == 3 and std.mem.eql(u8, ikey.ptr[0..3], "old")) {
+                        // Rev 10: a duplicate "old" key drops the previous
+                        // decode's records first, or the new lines would
+                        // append after stale ones.
+                        if (oldSpan != null) {
+                            accA.recs.clearRetainingCapacity();
+                            accA.raw = false;
+                        }
                         oldSpan = p.decodeString(&accA) orelse return -3;
                     } else if (ikey.len == 3 and std.mem.eql(u8, ikey.ptr[0..3], "new")) {
+                        if (newSpan != null) {
+                            accB.recs.clearRetainingCapacity();
+                            accB.raw = false;
+                        }
                         newSpan = p.decodeString(&accB) orelse return -3;
                     } else {
                         if (!p.skipValue()) return -3;
@@ -2323,6 +2438,9 @@ export fn processAll(inPtr: [*]u8, inLen: u32, outPtr: [*]u8, outCap: u32) i32 {
         // countLines, no splitLines, no lineHash re-read. buildPatchJson
         // streams the JSON-escaped patch straight into the output: no
         // patchBuf allocation and no second pass over the patch bytes.
+        // Rev 10: per-case raw flag for the patch emitter (accA.raw ==
+        // accB.raw here, after the all-or-nothing fixup above).
+        g_raw = accA.raw;
         const hdrBuf = bumpAlloc(24, 4) orelse return -2;
         const hdrPtr: [*]i32 = @ptrCast(@alignCast(hdrBuf));
         const idsBytes = (@as(usize, accA.recs.items.len) + @as(usize, accB.recs.items.len)) * 4;
